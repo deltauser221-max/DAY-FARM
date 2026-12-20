@@ -91,4 +91,753 @@ local function getRobberyPercent()
     if not tp then return 0 end
     local required = tp:GetAttribute("RequiredStolen") or 0
     if required <= 0 then return 0 end
-    local deposited = tp:GetAttribute("St
+    local deposited = tp:GetAttribute("StolenAmount") or 0
+    local inBag = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        inBag = inBag + (p:GetAttribute("CurrentStolenItems") or 0)
+    end
+    return math.min(100, math.floor((deposited + inBag) / required * 100))
+end
+
+local function getAllSeats()
+    local m = getMap()
+    if not m then return {} end
+    local container = m:FindFirstChild("Truck") or m:FindFirstChild("Boat")
+    if not container then return {} end
+    local seats = {}
+    for _, d in ipairs(container:GetDescendants()) do
+        if d:IsA("Seat") then table.insert(seats, d) end
+    end
+    return seats
+end
+
+local function getPromptPart(prompt)
+    local p = prompt.Parent
+    if not p then return nil end
+    if p:IsA("BasePart") then return p end
+    if p:IsA("Model") then return p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true) end
+    if p:IsA("Attachment") and p.Parent and p.Parent:IsA("BasePart") then return p.Parent end
+    return p:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function promptWorth(prompt)
+    local w = prompt:GetAttribute("Worth")
+    if w == nil and prompt.Parent then w = prompt.Parent:GetAttribute("Worth") end
+    return w
+end
+
+local function isDiamondPrompt(prompt)
+    if prompt:GetAttribute("Diamond") == true then return true end
+    local p = prompt.Parent
+    if not p then return false end
+    if p:GetAttribute("Diamond") == true then return true end
+    if p.Name == "Gem" or p.Name == "SuperGem" then return true end
+    local full = p:GetFullName()
+    if full:find("StealableItems.Gem") or full:find("StealableItems.SuperGem") then return true end
+    return false
+end
+
+-- ─── Item pivot (matches PromptPriority's focus-scoring reference) ───
+local function getItemPivotPosition(itemModel, fallbackPart)
+    if itemModel and itemModel:IsA("Model") then
+        local ok, pivot = pcall(function() return itemModel:GetPivot() end)
+        if ok and pivot then return pivot.Position end
+    elseif itemModel and itemModel:IsA("BasePart") then
+        return itemModel.Position
+    end
+    if fallbackPart then return fallbackPart.Position end
+    return Vector3.new(0, 0, 0)
+end
+
+-- ─── Visibility / results helpers ───
+local function isEffectivelyVisible(d)
+    local node = d
+    while node and not node:IsA("ScreenGui") do
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        node = node.Parent
+    end
+    return true
+end
+
+local function hasMatchResultsGui()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, gui in ipairs(pg:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Enabled then
+            for _, d in ipairs(gui:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
+                    if d.Text:find("QUICK MATCH") or d.Text:find("Successful Robbery") then
+                        if isEffectivelyVisible(d) then return true end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function isInActiveHeist()
+    local map = getMap()
+    if not map then return false end
+    if map:GetAttribute("Finished") == true then return false end
+    return true
+end
+
+local function waitForHeistStart(timeout)
+    print("[AUTO] Waiting for active heist...")
+    local t0 = tick()
+    while tick() - t0 < (timeout or 60) do
+        if not State.Running then return false end
+        if isInActiveHeist() then
+            print("[AUTO] Active heist detected")
+            task.wait(1.5)
+            return true
+        end
+        if hasMatchResultsGui() then
+            print("[AUTO] Match Results detected — AutoContinue=false, stopping")
+            return false
+        end
+        task.wait(0.5)
+    end
+    return false
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- CLEARERS (unchanged)
+-- ═══════════════════════════════════════════════════════════════
+
+local function breakParts(parts, label)
+    local bw = getBreakWindowRemote()
+    if not bw then return 0, "no_remote" end
+    local count = 0
+    local susStart = getSUS()
+    for _, part in ipairs(parts) do
+        if getSUS() > State.SUSPauseThreshold then
+            print(string.format("[AUTO] ⚠ SUS %.1f during %s — pausing", getSUS(), label))
+            while getSUS() > State.SUSPauseThreshold and getMap() do task.wait(1.5) end
+            if not getMap() then return count, "map_gone" end
+        end
+        if part:IsA("BasePart") then
+            pcall(function() bw:FireServer(part) end)
+            count = count + 1
+            if State.BreakBatch > 0 and count % State.BreakBatch == 0 then task.wait(State.BatchWait) end
+        end
+    end
+    print(string.format("[AUTO] Cleared %d %s | SUS %.1f→%.1f", count, label, susStart, getSUS()))
+    return count, "ok"
+end
+
+local function killAllGuards()
+    local m = getMap(); if not m then return 0, "no_map" end
+    local f = m:FindFirstChild("NPCS"); if not f then return 0, "no_folder" end
+    local all = {}
+    for _, guard in ipairs(f:GetChildren()) do
+        if guard:IsA("Model") then
+            for _, part in ipairs(guard:GetChildren()) do
+                if part:IsA("BasePart") then table.insert(all, part) end
+            end
+        end
+    end
+    return breakParts(all, "guard")
+end
+
+local function breakAllDoors()
+    local m = getMap(); if not m then return 0, "no_map" end
+    local f = m:FindFirstChild("Doors"); if not f then return 0, "no_folder" end
+    local all = {}
+    for _, door in ipairs(f:GetChildren()) do
+        if door:IsA("Model") then
+            for _, part in ipairs(door:GetDescendants()) do
+                if part:IsA("BasePart") then table.insert(all, part) end
+            end
+        end
+    end
+    return breakParts(all, "door")
+end
+
+local function breakAllCameras()
+    local m = getMap(); if not m then return 0, "no_map" end
+    local f = m:FindFirstChild("Cameras"); if not f then return 0, "no_folder" end
+    local all = {}
+    for _, cam in ipairs(f:GetChildren()) do
+        if cam:IsA("Model") then
+            for _, part in ipairs(cam:GetChildren()) do
+                if part:IsA("BasePart") then table.insert(all, part) end
+            end
+        end
+    end
+    return breakParts(all, "camera")
+end
+
+local function breakAllGlass()
+    local m = getMap(); if not m then return 0, "no_map" end
+    local f = m:FindFirstChild("BreakableGlass"); if not f then return 0, "no_folder" end
+    return breakParts(f:GetChildren(), "glass")
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- REACH CHECK (mirrors PromptPriority exactly)
+-- ═══════════════════════════════════════════════════════════════
+
+local function isItemInPromptReach(part, itemModel, char)
+    local head = char:FindFirstChild("Head")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not head or not hrp then return false end
+
+    local itemPos = getItemPivotPosition(itemModel, part)
+    if (itemPos - hrp.Position).Magnitude > 11 then return false end
+
+    local filter = RaycastParams.new()
+    filter.FilterType = Enum.RaycastFilterType.Exclude
+    local excludeList = { char }
+    if itemModel then table.insert(excludeList, itemModel) end
+    filter.FilterDescendantsInstances = excludeList
+    filter.RespectCanCollide = true
+    filter.IgnoreWater = true
+
+    local hit = workspace:Raycast(head.Position, itemPos - head.Position, filter)
+    return hit == nil
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- STEAL
+-- ═══════════════════════════════════════════════════════════════
+
+local function findPrompts()
+    local folder = getStealFolder()
+    if not folder then return {} end
+    local out = {}
+    for _, d in ipairs(folder:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Name == "StealPrompt" then table.insert(out, d) end
+    end
+    return out
+end
+
+local function scorePrompt(prompt)
+    local parent = prompt.Parent
+    if not parent then return nil end
+    local diamond = isDiamondPrompt(prompt)
+    local worth = promptWorth(prompt)
+    if worth == nil and not diamond then return nil end
+    worth = worth or 0
+    if not diamond and worth < State.MinWorth then return nil end
+    local hold = prompt.HoldDuration or 0
+    if hold <= 0 then hold = 0.2 end
+    local score = diamond and State.GemScore or (worth / hold)
+    if not diamond and score < State.MinScore then return nil end
+    return score, worth, hold
+end
+
+local function pickBestPrompt()
+    local best, bs, bw, bh = nil, -math.huge, 0, 0
+    for _, p in ipairs(findPrompts()) do
+        local fails = State.FailCounts[p] or 0
+        if fails < State.MaxFailsPerItem then
+            local s, w, h = scorePrompt(p)
+            if s and s > bs then best, bs, bw, bh = p, s, w, h end
+        end
+    end
+    return best, bs, bw, bh
+end
+
+local function disableOtherPrompts(targetPrompt, radius)
+    local tp = getPromptPart(targetPrompt)
+    if not tp then return {} end
+    local targetPos = tp.Position
+    local disabled = {}
+    local roots = { workspace.Map, workspace:FindFirstChild("ChristmasPickups"), workspace:FindFirstChild("ElectricBox") }
+    for _, root in ipairs(roots) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d ~= targetPrompt and d.Enabled then
+                    local op = getPromptPart(d)
+                    if op and (op.Position - targetPos).Magnitude <= radius then
+                        local origEn = d.Enabled
+                        local origPM = d:GetAttribute("PriorityMuted")
+                        d:SetAttribute("PriorityMuted", true)
+                        d.Enabled = false
+                        table.insert(disabled, { p = d, en = origEn, pm = origPM })
+                    end
+                end
+            end
+        end
+    end
+    return disabled
+end
+
+local function restorePrompts(disabled)
+    for _, e in ipairs(disabled) do
+        if e.p and e.p.Parent then
+            pcall(function() e.p.Enabled = e.en end)
+            pcall(function() e.p:SetAttribute("PriorityMuted", e.pm) end)
+        end
+    end
+end
+
+local function alignCamera(pos)
+    local cam = workspace.CurrentCamera
+    local char = getChar()
+    if not cam or not char then return nil, nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local camPos = hrp and (hrp.Position + Vector3.new(0, 2, 0)) or pos
+    local savedType, savedCFrame = cam.CameraType, cam.CFrame
+    pcall(function()
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(camPos, pos)
+    end)
+    return savedType, savedCFrame
+end
+
+local function restoreCamera(savedType, savedCFrame)
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    pcall(function()
+        if savedCFrame then cam.CFrame = savedCFrame end
+        cam.CameraType = savedType or Enum.CameraType.Custom
+    end)
+end
+
+local function attemptSteal(prompt, name, hold)
+    local parent = prompt.Parent
+    if not parent then return false, "no_parent" end
+    local part = getPromptPart(prompt)
+    if not part then return false, "no_part" end
+    local char = getChar()
+    if not char then return false, "no_char" end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false, "no_hrp" end
+
+    -- ─── ANCHOR the HRP — this is the actual freeze ───
+    pcall(function() hrp.Anchored = true end)
+
+    -- ─── Build closer candidates (1–3 studs) ───
+    local basePos = getItemPivotPosition(parent, part)  -- use pivot for placement too
+    local look = part.CFrame.LookVector
+    local itemModel = prompt.Parent
+    local candidates = {
+        {cf = CFrame.new(basePos + Vector3.new(0, 2, 0)),           label = "above2"},
+        {cf = CFrame.new(basePos + look * 2),                        label = "front2"},
+        {cf = CFrame.new(basePos - look * 2),                        label = "back2"},
+        {cf = CFrame.new(basePos + Vector3.new(0, 1, 0)),           label = "above1"},
+        {cf = CFrame.new(basePos + look * 1),                        label = "front1"},
+        {cf = CFrame.new(basePos - look * 1),                        label = "back1"},
+        {cf = CFrame.new(basePos + Vector3.new(0, 3, 0)),           label = "above3"},
+        {cf = CFrame.new(basePos + look * 3),                        label = "front3"},
+        {cf = CFrame.new(basePos - look * 3),                        label = "back3"},
+    }
+
+    -- ─── Iterate candidates with reach test (task.wait for weld propagation) ───
+    local chosen = candidates[1]
+    for _, cand in ipairs(candidates) do
+        pcall(function() hrp.CFrame = cand.cf end)
+        task.wait()  -- 1 frame for Head to follow HRP via weld
+        if isItemInPromptReach(part, itemModel, char) then
+            chosen = cand
+            break
+        end
+    end
+
+    -- We're already at chosen.cf (last iteration set it) — but re-set for safety
+    pcall(function() hrp.CFrame = chosen.cf end)
+    task.wait()
+
+    -- ─── Setup prompt ───
+    pcall(function() prompt:SetAttribute("SightCheck", false) end)
+    pcall(function() prompt:SetAttribute("PriorityMuted", nil) end)
+    pcall(function()
+        prompt.Enabled = true
+        prompt.RequiresLineOfSight = false
+        if prompt.MaxActivationDistance < 10 then prompt.MaxActivationDistance = 12 end
+    end)
+
+    -- Align camera to item's PIVOT position (matches PromptPriority scoring)
+    local savedType, savedCFrame = alignCamera(basePos)
+    task.wait(State.CameraAlignWait)
+
+    local disabled = disableOtherPrompts(prompt, State.DisableOtherRadius)
+    if #disabled > 0 then task.wait(State.DisableWait) end
+
+    -- Final state re-check right before E press (races with PromptPriority heartbeat)
+    pcall(function()
+        if prompt:GetAttribute("PriorityMuted") == true then
+            prompt:SetAttribute("PriorityMuted", nil)
+        end
+        if prompt.MaxActivationDistance == 0 then
+            prompt.MaxActivationDistance = 12
+        end
+        if not prompt.Enabled then
+            prompt.Enabled = true
+        end
+        if prompt.RequiresLineOfSight then
+            prompt.RequiresLineOfSight = false
+        end
+        if prompt:GetAttribute("SightCheck") ~= false then
+            prompt:SetAttribute("SightCheck", false)
+        end
+    end)
+
+    local function cleanup()
+        restorePrompts(disabled)
+        restoreCamera(savedType, savedCFrame)
+        if hrp and hrp.Parent then
+            pcall(function() hrp.Anchored = false end)
+        end
+    end
+
+    local beforeItems = LP:GetAttribute("CurrentStolenItems") or 0
+    local beforeGems  = LP:GetAttribute("CurrentStolenGems") or 0
+    local beforeWorth = LP:GetAttribute("CurrentStolenWorth") or 0
+    local keyCode = prompt.KeyboardKeyCode
+
+    lastHoldBegan = nil
+    pcall(function() VIM:SendKeyEvent(true, keyCode, false, game) end)
+    task.wait(0.35)
+    local focused = lastHoldBegan
+    if focused and focused ~= prompt then
+        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+        cleanup()
+        local nm = focused.Parent and focused.Parent.Name or "?"
+        return false, "wrong_focus:" .. nm .. "_" .. chosen.label
+    end
+    if not focused then
+        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+        cleanup()
+        return false, "no_focus_" .. chosen.label
+    end
+
+    local remaining = hold + 0.2 - 0.35
+    if remaining > 0 then task.wait(remaining) end
+    pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+
+    local t0 = tick()
+    while tick() - t0 < State.GrantTimeout do
+        local nowItems = LP:GetAttribute("CurrentStolenItems") or 0
+        local nowGems  = LP:GetAttribute("CurrentStolenGems") or 0
+        local nowWorth = LP:GetAttribute("CurrentStolenWorth") or 0
+        if nowItems > beforeItems or nowGems > beforeGems or nowWorth > beforeWorth then
+            cleanup()
+            return true, "ok_" .. chosen.label
+        end
+        task.wait(0.05)
+    end
+
+    cleanup()
+    return false, "no_grant_" .. chosen.label
+end
+
+local function depositItems()
+    local tp = getTouchPart()
+    if not tp then return false, "no_touchpart" end
+    local char = getChar()
+    if not char then return false, "no_char" end
+    local before = getBagScale()
+    if before <= 0 then return true, "already_empty" end
+
+    pcall(function() char.HumanoidRootPart.CFrame = tp.CFrame + Vector3.new(0, 15, 0) end)
+    task.wait(0.2)
+    pcall(function() char.HumanoidRootPart.CFrame = tp.CFrame + Vector3.new(0, 0.3, 0) end)
+    task.wait(0.3)
+
+    local t0 = tick()
+    local wiggled = false
+    while tick() - t0 < State.DepositWait do
+        local now = getBagScale()
+        if now < before * 0.5 then return true, string.format("deposited %.2f→%.2f", before, now) end
+        if not wiggled and tick() - t0 > 1 then
+            wiggled = true
+            pcall(function() char.HumanoidRootPart.CFrame = char.HumanoidRootPart.CFrame + Vector3.new(0, 2, 0) end)
+            task.wait(0.2)
+            pcall(function() char.HumanoidRootPart.CFrame = tp.CFrame + Vector3.new(0, 0.3, 0) end)
+        end
+        task.wait(0.1)
+    end
+    local final = getBagScale()
+    if final < before * 0.5 then return true, string.format("deposited %.2f→%.2f (retry)", before, final) end
+    return false, string.format("no_drop (%.2f→%.2f)", before, final)
+end
+
+local function runStealLoop(phaseLabel)
+    print(string.format("[AUTO] ═══ STEALING (%s) ═══", phaseLabel))
+    local lastReportedRobbery = -1
+    while State.Running do
+        task.wait(0.3)
+        if not getChar() then task.wait(1); continue end
+        if isCaught() then print("[AUTO] CAUGHT"); return "caught" end
+        if isDead()   then print("[AUTO] DEAD");   return "dead" end
+        if not getMap() then print("[AUTO] Map gone"); return "map_gone" end
+        if isFinished() then print("[AUTO] Map.Finished"); return "finished" end
+
+        local robbery = getRobberyPercent()
+        if robbery ~= lastReportedRobbery and robbery % 10 == 0 then
+            lastReportedRobbery = robbery
+            print(string.format("[AUTO] Robbery: %d%%", robbery))
+        end
+        if robbery >= 100 then print("[AUTO] ROBBERY 100% — steal loop done"); return "robbery_100" end
+
+        local sus = getSUS()
+        if sus > State.MaxSUS then print(string.format("[AUTO] SUS %.1f — waiting", sus)); task.wait(2); continue end
+        if getNoticeState() ~= nil then
+            print("[AUTO] Noticed (" .. tostring(getNoticeState()) .. ") — backing off")
+            task.wait(State.NoticeCooldown); continue
+        end
+
+        local bag = getBagScale()
+        if bag >= State.MaxBagScale then
+            print(string.format("[AUTO] Bag %.2f — depositing", bag))
+            local ok, msg = depositItems()
+            if ok then State.Deposits = State.Deposits + 1; print(string.format("[AUTO] Deposit #%d | %s", State.Deposits, msg))
+            else print("[AUTO] DEPOSIT FAIL: " .. msg); task.wait(2) end
+            continue
+        end
+
+        local best, score, worth, hold = pickBestPrompt()
+        if not best then
+            print(string.format("[AUTO] No eligible targets in %s | robbery=%d%% prompts=%d", phaseLabel, getRobberyPercent(), #findPrompts()))
+            return "no_targets"
+        end
+
+        local targetName  = best.Parent and best.Parent.Name or "?"
+        local failCount   = State.FailCounts[best] or 0
+        print(string.format("[AUTO] → %s | worth=%d hold=%.2f %.0f/s | fails=%d", targetName, worth, hold, score, failCount))
+
+        local ok, reason = attemptSteal(best, targetName, hold)
+        if ok then
+            State.Stolen = State.Stolen + 1
+            State.SessionWorth = LP:GetAttribute("CurrentStolenWorth") or 0
+            State.FailCounts[best] = 0
+            print(string.format("[AUTO] #%d stolen | worth=%d gems=%d bag=%.2f [%s]",
+                State.Stolen, State.SessionWorth, LP:GetAttribute("CurrentStolenGems") or 0, getBagScale(), reason))
+        else
+            State.Failures = State.Failures + 1
+            State.FailCounts[best] = failCount + 1
+            print("[AUTO] FAIL: " .. targetName .. " (" .. (failCount+1) .. "/" .. State.MaxFailsPerItem .. ") reason=" .. tostring(reason))
+        end
+    end
+    return "stopped"
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- SEATING + ESCAPE (unchanged from V0.7.9)
+-- ═══════════════════════════════════════════════════════════════
+
+local function sitOnSeat()
+    local seats = getAllSeats()
+    if #seats == 0 then return false, "no_seats" end
+    print(string.format("[AUTO] Seating — %d seats available", #seats))
+    local char = getChar()
+    if not char then return false, "no_char" end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false, "no_humanoid" end
+
+    local function aborted()
+        if not State.Running then return "stopped" end
+        if isCaught() then return "caught" end
+        if isDead()   then return "dead" end
+        if isFinished() or not getMap() then return "round_ended" end
+        return nil
+    end
+
+    for i, seat in ipairs(seats) do
+        local a = aborted(); if a then return false, a end
+        if isVanSeated() then return true, "seated_p1_" .. i end
+        if seat.Occupant == nil and seat.Parent and not seat.Disabled then
+            pcall(function() seat:Sit(hum) end)
+            task.wait(State.SeatSitDelay)
+            if isVanSeated() or seat.Occupant == hum then return true, "seated_p1_" .. i end
+        end
+    end
+
+    for i, seat in ipairs(seats) do
+        local a = aborted(); if a then return false, a end
+        if isVanSeated() then return true, "seated_p2_" .. i end
+        if seat.Occupant == nil and seat.Parent then
+            pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame + Vector3.new(0, 1, 0) end)
+            task.wait(0.1)
+            pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame end)
+            task.wait(State.SeatTpDelay)
+            if isVanSeated() or seat.Occupant == hum then return true, "seated_p2_" .. i end
+            pcall(function() seat:Sit(hum) end)
+            task.wait(0.1)
+            if isVanSeated() or seat.Occupant == hum then return true, "seated_p2_sit_" .. i end
+        end
+    end
+
+    for cycle = 1, State.SeatMaxCycles do
+        local a = aborted(); if a then return false, a end
+        if isVanSeated() then return true, "seated_c" .. cycle end
+        for i, seat in ipairs(seats) do
+            local a2 = aborted(); if a2 then return false, a2 end
+            if isVanSeated() then return true, "seated_c" .. cycle .. "_" .. i end
+            if seat.Occupant == nil and seat.Parent then
+                pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame end)
+                task.wait(0.25)
+                if isVanSeated() or seat.Occupant == hum then return true, "seated_c" .. cycle .. "_" .. i end
+                pcall(function() seat:Sit(hum) end)
+                task.wait(0.2)
+                if isVanSeated() or seat.Occupant == hum then return true, "seated_c" .. cycle .. "_sit_" .. i end
+            end
+        end
+        if cycle < State.SeatMaxCycles then
+            print(string.format("[AUTO] seat cycle %d/%d — retrying", cycle, State.SeatMaxCycles))
+            task.wait(0.2)
+        end
+    end
+    return false, "not_seated"
+end
+
+local function waitForMatchResultsOrLobby()
+    print("[AUTO] Waiting for Match Results / lobby transition...")
+    local t0 = tick()
+    while tick() - t0 < 90 do
+        if hasMatchResultsGui() then print("[AUTO] Match Results screen detected"); return true, "match_results" end
+        if workspace:FindFirstChild("Map") == nil then print("[AUTO] Map gone — lobby"); return true, "map_gone" end
+        if LP:GetAttribute("LobbyCoinIntroFinished") == true then print("[AUTO] Lobby intro finished"); return true, "lobby" end
+        task.wait(0.5)
+    end
+    return false, "timeout"
+end
+
+local function escapeSequence()
+    if isFinished() or hasMatchResultsGui() then
+        print("[AUTO] Round already finished — waiting for Match Results/lobby")
+        return waitForMatchResultsOrLobby()
+    end
+
+    if getBagScale() > 0 then
+        local ok, msg = depositItems()
+        if ok then State.Deposits = State.Deposits + 1; print(string.format("[AUTO] Final deposit #%d | %s", State.Deposits, msg)) end
+    end
+
+    if isFinished() or hasMatchResultsGui() then
+        print("[AUTO] Round finished after final deposit")
+        return waitForMatchResultsOrLobby()
+    end
+
+    print(string.format("[AUTO] Robbery %d%% — sitting on seat to leave", getRobberyPercent()))
+
+    local susT0 = tick()
+    while getSUS() > 70 and tick() - susT0 < 10 do task.wait(0.5) end
+
+    local seated, reason = sitOnSeat()
+    if not seated then
+        print("[AUTO] Could not sit: " .. tostring(reason) .. " — waiting for timer end")
+        return waitForMatchResultsOrLobby()
+    end
+    print("[AUTO] Seated (" .. tostring(reason) .. ") — waiting for LeaveVote == Ready")
+
+    local readyT0 = tick()
+    local voteFired = false
+    while tick() - readyT0 < State.ReadyWaitShort do
+        if isFinished() or hasMatchResultsGui() then
+            print("[AUTO] Round ended while waiting for Ready")
+            return waitForMatchResultsOrLobby()
+        end
+        if isCaught() then
+            print("[AUTO] Caught while seated")
+            return waitForMatchResultsOrLobby()
+        end
+        local vote = getLeaveVote()
+        if vote == "Ready" then
+            local lnv = getLeaveNowRemote()
+            if lnv then
+                pcall(function() lnv:FireServer() end)
+                print("[AUTO] LeaveNowVote fired (Ready state)")
+                voteFired = true
+                break
+            else
+                return false, "no_leave_remote"
+            end
+        end
+        task.wait(0.3)
+    end
+
+    if not voteFired then
+        print("[AUTO] LeaveVote not Ready after " .. State.ReadyWaitShort .. "s — firing directly")
+        local lnv = getLeaveNowRemote()
+        if lnv then
+            pcall(function() lnv:FireServer() end)
+            print("[AUTO] LeaveNowVote fired (direct)")
+        end
+    end
+
+    return waitForMatchResultsOrLobby()
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- ROUND + MAIN
+-- ═══════════════════════════════════════════════════════════════
+
+local function runOneRound()
+    State.FailCounts = {}
+    State.Stolen     = 0
+    State.Deposits   = 0
+    State.Failures   = 0
+
+    print("[AUTO] ═══ PHASE 1: Killing guards ═══")
+    if State.KillGuards then killAllGuards() end
+
+    print("[AUTO] ═══ PHASE 2: Breaking doors + cameras ═══")
+    if State.BreakDoors and getMap() then breakAllDoors() end
+    if State.BreakCameras and getMap() then breakAllCameras() end
+
+    local phase3Result = "skipped"
+    if getMap() and not isFinished() then phase3Result = runStealLoop("pre-glass") end
+
+    if State.BreakGlass and State.Running and getMap()
+       and phase3Result ~= "caught" and phase3Result ~= "dead" and phase3Result ~= "map_gone"
+       and phase3Result ~= "finished" and getRobberyPercent() < 100 then
+        print("[AUTO] ═══ PHASE 4: Breaking glass ═══")
+        breakAllGlass()
+        task.wait(0.5)
+        print("[AUTO] Resetting fail counts — glass items now retryable")
+        State.FailCounts = {}
+        if getMap() and not isFinished() then runStealLoop("post-glass") end
+    end
+
+    if State.Running and getMap() and not isFinished() and not isCaught() and not isDead()
+       and getRobberyPercent() < 100 then
+        print("[AUTO] Robbery <100% after post-glass — final retry pass")
+        State.FailCounts = {}
+        task.wait(0.5)
+        runStealLoop("final-retry")
+    end
+
+    if State.Running and getChar() and not isCaught() and not isDead() then
+        print("[AUTO] ═══ PHASE 6: Escape ═══")
+        local ok, msg = escapeSequence()
+        print("[AUTO] Escape result: " .. tostring(msg))
+    end
+
+    State.RoundsCompleted = State.RoundsCompleted + 1
+    print(string.format("[AUTO] ═══ ROUND %d COMPLETE | stolen=%d deposits=%d failures=%d ═══",
+        State.RoundsCompleted, State.Stolen, State.Deposits, State.Failures))
+end
+
+local function mainLoop()
+    print("[AUTO V0.8.0] Started | AutoContinue=" .. tostring(State.AutoContinue))
+    if not waitForHeistStart(60) then
+        print("[AUTO] No heist started — stopping")
+        State.Running = false
+        return
+    end
+    while State.Running do
+        if State.RoundsCompleted >= State.MaxRounds then
+            print("[AUTO] Reached MaxRounds=" .. State.MaxRounds .. " — stopping")
+            break
+        end
+        runOneRound()
+        if not State.Running then break end
+        if not State.AutoContinue then
+            print("[AUTO] AutoContinue=false — stopping after round " .. State.RoundsCompleted)
+            break
+        end
+    end
+    State.Running = false
+    print(string.format("[AUTO V0.8.0] Stopped | rounds=%d stolen=%d deposits=%d failures=%d",
+        State.RoundsCompleted, State.Stolen, State.Deposits, State.Failures))
+end
+
+function StartAutoSteal() if State.Running then return end; State.Running = true; task.spawn(mainLoop) end
+function StopAutoSteal()  State.Running = false end
+
+StartAutoSteal()
