@@ -1,0 +1,94 @@
+-- Rob It — Auto Steal Loop V0.8.0
+-- Fix: Anchored = true (PlatformStand doesn't stop gravity)
+-- Closer candidates (1-2 studs), camera align to item pivot, final state re-check
+
+local RS      = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local LP      = Players.LocalPlayer
+local VIM     = game:GetService("VirtualInputManager")
+local PPS     = game:GetService("ProximityPromptService")
+
+local State = {
+    Running           = false,
+    AutoContinue      = false,
+    MaxRounds         = 1,
+
+    KillGuards        = true,
+    BreakDoors        = true,
+    BreakCameras      = true,
+    BreakGlass        = true,
+    BreakBatch        = 20,
+    BatchWait         = 0.01,
+    SUSPauseThreshold = 25,
+
+    MinWorth          = 0,
+    MinScore          = 0,
+    GemScore          = 1e9,
+    MaxBagScale       = 9.5,
+    MaxSUS            = 55,
+    NoticeCooldown    = 1.5,
+    DepositWait       = 3.0,
+    CameraAlignWait   = 0.2,
+    DisableOtherRadius = 20,
+    DisableWait       = 0.15,
+    GrantTimeout      = 2.0,
+    MaxFailsPerItem   = 3,
+
+    SeatMaxCycles     = 2,
+    SeatSitDelay      = 0.15,
+    SeatTpDelay       = 0.2,
+    ReadyWaitShort    = 20.0,
+
+    RoundsCompleted   = 0,
+    Stolen            = 0,
+    SessionWorth      = 0,
+    Deposits          = 0,
+    Failures          = 0,
+    FailCounts        = {},
+}
+
+local lastHoldBegan = nil
+PPS.PromptButtonHoldBegan:Connect(function(prompt, player)
+    if player == LP then lastHoldBegan = prompt end
+end)
+
+local function getChar()
+    local c = LP.Character
+    if c and c:FindFirstChild("HumanoidRootPart") and c:FindFirstChildOfClass("Humanoid") then
+        if c.Humanoid.Health > 0 then return c end
+    end
+end
+local function getMap()          return workspace:FindFirstChild("Map") end
+local function getStealFolder()  local m = getMap(); return m and m:FindFirstChild("StealableItems") end
+local function getSUS()          local m = getMap(); local s = m and m:FindFirstChild("SuspiciousAmount"); return s and s.Value or 0 end
+local function getBagScale()     return LP:GetAttribute("BagScale") or 0 end
+local function getNoticeState()  return LP:GetAttribute("NoticeState_") end
+local function isCaught()        return LP:GetAttribute("Caught") == true end
+local function isDead()          return LP:GetAttribute("Dead") == true end
+local function getLeaveVote()    local m = getMap(); return m and m:GetAttribute("LeaveVote") end
+local function isVanSeated()     return LP:GetAttribute("VanSeated") == true end
+local function isFinished()      local m = getMap(); return m and m:GetAttribute("Finished") == true end
+
+local function getBreakWindowRemote()
+    local rw = RS:FindFirstChild("Remotes")
+    rw = rw and rw:FindFirstChild("Utilities")
+    return rw and rw:FindFirstChild("BreakWindow")
+end
+local function getLeaveNowRemote()
+    local rw = RS:FindFirstChild("Remotes")
+    return rw and rw:FindFirstChild("LeaveNowVote")
+end
+local function getTouchPart()
+    local m = getMap()
+    local ct = m and m:FindFirstChild("CollectTruck")
+    if not ct then return nil end
+    local tp = ct:FindFirstChild("TouchPart")
+    if tp and tp:IsA("BasePart") then return tp end
+end
+
+local function getRobberyPercent()
+    local tp = getTouchPart()
+    if not tp then return 0 end
+    local required = tp:GetAttribute("RequiredStolen") or 0
+    if required <= 0 then return 0 end
+    local deposited = tp:GetAttribute("St
