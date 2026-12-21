@@ -1,56 +1,260 @@
--- Rob It — Auto Steal Loop V0.8.0
--- Fix: Anchored = true (PlatformStand doesn't stop gravity)
--- Closer candidates (1-2 studs), camera align to item pivot, final state re-check
+-- ═══════════════════════════════════════════════════════════════
+-- ROB IT — AUTO STEAL (FLUENT UI, CONFIG-PERSISTENT)
+-- V1.1.4 — Correct QueuePads root hierarchy + wait for an available pad
+-- ═══════════════════════════════════════════════════════════════
 
+-- ── Services ───────────────────────────────────────────────
 local RS      = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
 local LP      = Players.LocalPlayer
 local VIM     = game:GetService("VirtualInputManager")
 local PPS     = game:GetService("ProximityPromptService")
+local CoreGui = game:GetService("CoreGui")
+
+-- ── Load Fluent ────────────────────────────────────────────
+local Fluent, SaveManager, InterfaceManager = loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/Majorise/Fluent/refs/heads/luau/Fluent-Modded.lua"
+))()
+
+-- ═══════════════════════════════════════════════════════════════
+-- CONFIG (persistent via Fluent SaveManager)
+-- ═══════════════════════════════════════════════════════════════
+
+local Config = {
+    -- Loop
+    AutoSteal       = false,       -- master toggle (default off, safe)
+    AutoContinue    = true,        -- auto-replay after each heist
+    MaxRounds       = 999,
+
+    -- Clearers
+    KillGuards      = true,
+    BreakDoors      = true,
+    BreakCameras    = true,
+    BreakGlass      = true,
+
+    -- Steal filters
+    SortBy          = "score",     -- "score" | "worth_high" | "worth_low"
+    MinWorth        = 0,
+    MaxFailsPerItem = 3,
+    PrioritizeGems  = true,
+    FastAbortRetry  = true,
+    HoldMargin      = 0.15,
+
+    -- Escape
+    MaxBagScale     = 9.5,
+    MaxSUS          = 55,
+    NoticeCooldown  = 1.5,
+    AutoSkipIntro   = true,
+
+    -- Lobby startup
+    LobbyStartMethod   = "Create Run", -- "Create Run" | "Quick Match"
+    LobbyStartFallback = "Retry",      -- "Retry" | "Other Method"
+    Map                = "House",
+    Difficulty         = "Easy",
+    MaxQueue           = 1,
+
+    -- After-heist lifecycle
+    AfterHeistAction   = "Replay", -- "Replay" | "Quick Match" | "Lobby"
+    ActionFallback     = "Lobby",  -- "Lobby" | "Stop"
+
+    -- Lifecycle waits
+    ResultsReadyTimeout = 180,
+    ActionTimeout       = 90,
+    QuickMatchInvokeWait = 30,
+    QuickMatchTransitionTimeout = 20, -- results client expects teleport in ~15s after acceptance
+    LobbyReadyTimeout   = 180,
+    LobbyStartTimeout  = 120,
+    LobbyRetryWait     = 10,
+
+    -- Advanced timings
+    LoopWait        = 0.12,
+    SettleAfterTp   = 0.10,
+    CameraAlignWait = 0.13,
+    DisableWait     = 0.12,
+    StartWait       = 2.5,
+    EndExtra        = 3.0,
+    GrantFallback   = 3.0,
+}
+
+-- ═══════════════════════════════════════════════════════════════
+-- SESSION STATE
+-- getgenv survives many executor teleports/re-executions. This is
+-- best-effort persistence; an executor reset may clear it.
+-- ═══════════════════════════════════════════════════════════════
+
+local GlobalEnv = (type(getgenv) == "function" and getgenv()) or _G
+local SessionKey = "__RobItAutoStealSession_V1"
+local SessionData = GlobalEnv[SessionKey]
+
+if type(SessionData) ~= "table" then
+    SessionData = { Rounds = 0 }
+    GlobalEnv[SessionKey] = SessionData
+end
+
+local PreviousController = GlobalEnv.__RobItAutoStealController
+if type(PreviousController) == "table" and type(PreviousController.Stop) == "function" then
+    pcall(PreviousController.Stop)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- STATIC MAP CATALOGUE
+-- Mirrors ReplicatedStorage.modules.Maps without requiring modules.
+-- ═══════════════════════════════════════════════════════════════
+
+local IsSpecialGame = game.GameId == 9424506948
+local MapCatalog = {
+    {
+        mapName = "House",
+        image = "rbxassetid://105010173695795",
+        placeId = IsSpecialGame and 82316016871591 or 83907398368798,
+    },
+    {
+        mapName = "Jewelry Store",
+        image = "rbxassetid://83214590262482",
+        Price = 5,
+        PriceHigh = 10,
+        RobuxID = 3496580666,
+    },
+    {
+        mapName = "Mansion",
+        image = "rbxassetid://79010375182772",
+        Price = 25,
+        PriceHigh = 35,
+        RobuxID = 3496580668,
+    },
+    {
+        mapName = "Bank",
+        image = "rbxassetid://91292276531154",
+        Price = 50,
+        PriceHigh = 75,
+        RobuxID = 3496580662,
+    },
+    {
+        mapName = "Yacht",
+        image = "rbxassetid://94744765767464",
+        Price = 75,
+        PriceHigh = 100,
+        RobuxID = 3523145984,
+    },
+    {
+        mapName = "Museum",
+        image = "rbxassetid://127103380802783",
+        Price = 100,
+        PriceHigh = 150,
+        RobuxID = 3496580671,
+    },
+    {
+        mapName = "Hotel",
+        image = "rbxassetid://137578291062587",
+        Price = 125,
+        PriceHigh = 150,
+        RobuxID = 3714362487,
+    },
+    {
+        mapName = "Mall",
+        image = "rbxassetid://113632004219705",
+        Price = 150,
+        PriceHigh = 200,
+        RobuxID = 3503312941,
+    },
+    {
+        mapName = "Casino",
+        displayName = "Royale",
+        image = "rbxassetid://139292716380094",
+        Price = 200,
+        PriceHigh = 250,
+        RobuxID = 3720115189,
+    },
+}
+
+local function getMapEntry(mapName)
+    for _, entry in ipairs(MapCatalog) do
+        if entry.mapName == mapName then
+            return entry
+        end
+    end
+    return nil
+end
+
+local function isMapOwned(entry)
+    if not entry then return false end
+    if entry.Price == nil then return true end
+
+    local mapFolder = LP:FindFirstChild("MapFolder")
+    return mapFolder ~= nil and mapFolder:FindFirstChild(entry.mapName) ~= nil
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- RUNTIME STATE
+-- ═══════════════════════════════════════════════════════════════
 
 local State = {
-    Running           = false,
-    AutoContinue      = false,
-    MaxRounds         = 1,
+    Running         = false,
+    Phase           = "idle",
+    Stolen          = 0,
+    SessionWorth    = 0,
+    Deposits        = 0,
+    Failures        = 0,
+    Rounds          = math.max(0, tonumber(SessionData.Rounds) or 0),
+    CurrentRobbery  = 0,
+    CurrentSUS      = 0,
+    FailCounts      = {},
+    WorkingTier     = {},
+    AbortStats      = {},
+    LastHeistStart  = nil,
+    LastHeistEnd    = nil,
 
-    KillGuards        = true,
-    BreakDoors        = true,
-    BreakCameras      = true,
-    BreakGlass        = true,
-    BreakBatch        = 20,
-    BatchWait         = 0.01,
-    SUSPauseThreshold = 25,
-
-    MinWorth          = 0,
-    MinScore          = 0,
-    GemScore          = 1e9,
-    MaxBagScale       = 9.5,
-    MaxSUS            = 55,
-    NoticeCooldown    = 1.5,
-    DepositWait       = 3.0,
-    CameraAlignWait   = 0.2,
-    DisableOtherRadius = 20,
-    DisableWait       = 0.15,
-    GrantTimeout      = 2.0,
-    MaxFailsPerItem   = 3,
-
-    SeatMaxCycles     = 2,
-    SeatSitDelay      = 0.15,
-    SeatTpDelay       = 0.2,
-    ReadyWaitShort    = 20.0,
-
-    RoundsCompleted   = 0,
-    Stolen            = 0,
-    SessionWorth      = 0,
-    Deposits          = 0,
-    Failures          = 0,
-    FailCounts        = {},
+    HeistMap            = nil,
+    ResultsActionDone   = false,
+    ResultsFallbackAt   = 0,
+    LobbyAttempt        = 0,
+    LobbyInFlight       = false,
+    LastTeleportFailure = nil,
 }
+
+local TeleportService = game:GetService("TeleportService")
+TeleportService.TeleportInitFailed:Connect(function(player, result, errorMessage, placeId)
+    if player == LP then
+        State.LastTeleportFailure = {
+            Result = tostring(result),
+            Message = tostring(errorMessage),
+            PlaceId = tonumber(placeId),
+            Time = tick(),
+        }
+        warn(string.format("[AUTO] TeleportInitFailed | result=%s | placeId=%s | %s",
+            tostring(result), tostring(placeId), tostring(errorMessage)))
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+-- EVENT HOOKS
+-- ═══════════════════════════════════════════════════════════════
 
 local lastHoldBegan = nil
 PPS.PromptButtonHoldBegan:Connect(function(prompt, player)
     if player == LP then lastHoldBegan = prompt end
 end)
+
+local AnimateStealingRemote = nil
+do
+    local rw = RS:FindFirstChild("Remotes")
+    AnimateStealingRemote = rw and rw:FindFirstChild("AnimateStealing")
+end
+
+local stealEvents = {}
+if AnimateStealingRemote then
+    AnimateStealingRemote.OnClientEvent:Connect(function(a, itemModel, dur, success)
+        table.insert(stealEvents, {
+            t = tick(), started = (a == true), item = itemModel,
+            duration = tonumber(dur) or 0, success = (success == true),
+        })
+        if #stealEvents > 30 then table.remove(stealEvents, 1) end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- HELPERS
+-- ═══════════════════════════════════════════════════════════════
 
 local function getChar()
     local c = LP.Character
@@ -59,6 +263,28 @@ local function getChar()
     end
 end
 local function getMap()          return workspace:FindFirstChild("Map") end
+
+-- A Workspace child named "Map" is not sufficient evidence of an active
+-- robbery. In the lobby, the world can still contain a Map instance while
+-- QueuePads is present. The decompiled heist scripts use these three direct
+-- children as runtime dependencies: StealableItems, CollectTruck.TouchPart,
+-- and SuspiciousAmount. Require all three before treating Map as a heist.
+local function isActiveHeistMap(map)
+    if not map or map:GetAttribute("Finished") == true then
+        return false
+    end
+
+    local stealableItems = map:FindFirstChild("StealableItems")
+    local collectTruck = map:FindFirstChild("CollectTruck")
+    local touchPart = collectTruck and collectTruck:FindFirstChild("TouchPart")
+    local suspiciousAmount = map:FindFirstChild("SuspiciousAmount")
+
+    return stealableItems ~= nil
+        and touchPart ~= nil
+        and touchPart:IsA("BasePart")
+        and suspiciousAmount ~= nil
+end
+
 local function getStealFolder()  local m = getMap(); return m and m:FindFirstChild("StealableItems") end
 local function getSUS()          local m = getMap(); local s = m and m:FindFirstChild("SuspiciousAmount"); return s and s.Value or 0 end
 local function getBagScale()     return LP:GetAttribute("BagScale") or 0 end
@@ -70,25 +296,26 @@ local function isVanSeated()     return LP:GetAttribute("VanSeated") == true end
 local function isFinished()      local m = getMap(); return m and m:GetAttribute("Finished") == true end
 
 local function getBreakWindowRemote()
-    local rw = RS:FindFirstChild("Remotes")
-    rw = rw and rw:FindFirstChild("Utilities")
+    local rw = RS:FindFirstChild("Remotes"); rw = rw and rw:FindFirstChild("Utilities")
     return rw and rw:FindFirstChild("BreakWindow")
 end
 local function getLeaveNowRemote()
     local rw = RS:FindFirstChild("Remotes")
     return rw and rw:FindFirstChild("LeaveNowVote")
 end
+local function getSkipEventRemote()
+    local rw = RS:FindFirstChild("Remotes")
+    return rw and rw:FindFirstChild("SkipEvent")
+end
 local function getTouchPart()
-    local m = getMap()
-    local ct = m and m:FindFirstChild("CollectTruck")
+    local m = getMap(); local ct = m and m:FindFirstChild("CollectTruck")
     if not ct then return nil end
     local tp = ct:FindFirstChild("TouchPart")
     if tp and tp:IsA("BasePart") then return tp end
 end
 
 local function getRobberyPercent()
-    local tp = getTouchPart()
-    if not tp then return 0 end
+    local tp = getTouchPart(); if not tp then return 0 end
     local required = tp:GetAttribute("RequiredStolen") or 0
     if required <= 0 then return 0 end
     local deposited = tp:GetAttribute("StolenAmount") or 0
@@ -100,8 +327,7 @@ local function getRobberyPercent()
 end
 
 local function getAllSeats()
-    local m = getMap()
-    if not m then return {} end
+    local m = getMap(); if not m then return {} end
     local container = m:FindFirstChild("Truck") or m:FindFirstChild("Boat")
     if not container then return {} end
     local seats = {}
@@ -112,8 +338,7 @@ local function getAllSeats()
 end
 
 local function getPromptPart(prompt)
-    local p = prompt.Parent
-    if not p then return nil end
+    local p = prompt.Parent; if not p then return nil end
     if p:IsA("BasePart") then return p end
     if p:IsA("Model") then return p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true) end
     if p:IsA("Attachment") and p.Parent and p.Parent:IsA("BasePart") then return p.Parent end
@@ -128,8 +353,7 @@ end
 
 local function isDiamondPrompt(prompt)
     if prompt:GetAttribute("Diamond") == true then return true end
-    local p = prompt.Parent
-    if not p then return false end
+    local p = prompt.Parent; if not p then return false end
     if p:GetAttribute("Diamond") == true then return true end
     if p.Name == "Gem" or p.Name == "SuperGem" then return true end
     local full = p:GetFullName()
@@ -137,7 +361,6 @@ local function isDiamondPrompt(prompt)
     return false
 end
 
--- ─── Item pivot (matches PromptPriority's focus-scoring reference) ───
 local function getItemPivotPosition(itemModel, fallbackPart)
     if itemModel and itemModel:IsA("Model") then
         local ok, pivot = pcall(function() return itemModel:GetPivot() end)
@@ -149,7 +372,22 @@ local function getItemPivotPosition(itemModel, fallbackPart)
     return Vector3.new(0, 0, 0)
 end
 
--- ─── Visibility / results helpers ───
+local function sizeBucket(parent)
+    if not parent or not parent:IsA("Model") then return "na" end
+    local ok, size = pcall(function() return parent:GetExtentsSize() end)
+    if not ok or not size then return "na" end
+    local mag = size.Magnitude
+    if mag > 20 then return "huge"
+    elseif mag > 8 then return "large"
+    elseif mag > 3 then return "medium"
+    else return "small" end
+end
+
+local function isLargeModel(parent)
+    local b = sizeBucket(parent)
+    return b == "large" or b == "huge"
+end
+
 local function isEffectivelyVisible(d)
     local node = d
     while node and not node:IsA("ScreenGui") do
@@ -160,8 +398,7 @@ local function isEffectivelyVisible(d)
 end
 
 local function hasMatchResultsGui()
-    local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then return false end
+    local pg = LP:FindFirstChild("PlayerGui"); if not pg then return false end
     for _, gui in ipairs(pg:GetChildren()) do
         if gui:IsA("ScreenGui") and gui.Enabled then
             for _, d in ipairs(gui:GetDescendants()) do
@@ -176,60 +413,289 @@ local function hasMatchResultsGui()
     return false
 end
 
-local function isInActiveHeist()
-    local map = getMap()
-    if not map then return false end
-    if map:GetAttribute("Finished") == true then return false end
-    return true
+-- ═══════════════════════════════════════════════════════════════
+-- INTRO / LOADING DETECTION
+-- ═══════════════════════════════════════════════════════════════
+
+local function isIntroActive()
+    local pg = LP:FindFirstChild("PlayerGui"); if not pg then return false end
+    local mf = pg:FindFirstChild("MainFrame")
+    return mf and mf:GetAttribute("HeistIntroActive") == true
 end
 
-local function waitForHeistStart(timeout)
-    print("[AUTO] Waiting for active heist...")
-    local t0 = tick()
-    while tick() - t0 < (timeout or 60) do
-        if not State.Running then return false end
-        if isInActiveHeist() then
-            print("[AUTO] Active heist detected")
-            task.wait(1.5)
-            return true
-        end
-        if hasMatchResultsGui() then
-            print("[AUTO] Match Results detected — AutoContinue=false, stopping")
-            return false
-        end
-        task.wait(0.5)
-    end
+local function isLoading()
+    local pg = LP:FindFirstChild("PlayerGui"); if not pg then return false end
+    local mf = pg:FindFirstChild("MainFrame")
+    return mf and mf:GetAttribute("HeistLoadingOwnsUI") == true
+end
+
+local function isHeistBusy()
+    return isIntroActive() or isLoading()
+        or (LP:FindFirstChild("PlayerGui") and LP.PlayerGui:GetAttribute("HeistIntroHold") == true)
+end
+
+local function trySkipIntro()
+    local se = getSkipEventRemote()
+    if se then pcall(function() se:FireServer() end); return true end
     return false
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- CLEARERS (unchanged)
+-- PHASE DETECTION
+-- ═══════════════════════════════════════════════════════════════
+
+local function getFinishedStatsFrame()
+    local playerGui = LP:FindFirstChild("PlayerGui")
+    if not playerGui then return nil end
+
+    local screenGui = playerGui:FindFirstChild("ScreenGui")
+    local finishedStats = screenGui and screenGui:FindFirstChild("FinishedStats")
+    if finishedStats then return finishedStats end
+
+    -- Fallback for UI hierarchy variations; not used by the steal hot loop.
+    for _, descendant in ipairs(playerGui:GetDescendants()) do
+        if descendant.Name == "FinishedStats" and descendant:IsA("GuiObject") then
+            return descendant
+        end
+    end
+    return nil
+end
+
+local function waitForResultsReady(timeout)
+    local startedAt = tick()
+    local timeoutSeconds = timeout or Config.ResultsReadyTimeout
+
+    while State.Running and tick() - startedAt < timeoutSeconds do
+        local frame = getFinishedStatsFrame()
+        if frame and frame:GetAttribute("EndCardsShown") == true then
+            local completionReward = frame:FindFirstChild("CompletionReward", true)
+            local buttonControls = completionReward and completionReward:FindFirstChild("ButtonControls")
+            local replayButton = buttonControls and buttonControls:FindFirstChild("Replay")
+
+            if replayButton and replayButton:IsA("GuiButton") and replayButton.Visible then
+                -- The decompiled ViewStats code sets EndCardsShown before it
+                -- finishes wiring result controls; allow its UI setup to settle.
+                task.wait(0.6)
+                if State.Running and frame.Parent
+                    and frame:GetAttribute("EndCardsShown") == true then
+                    return frame
+                end
+            end
+        end
+        task.wait(0.25)
+    end
+
+    return nil
+end
+
+local function waitForLifecycleTransition(previousMap, timeout, allowLobby)
+    local startedAt = tick()
+    local timeoutSeconds = timeout or Config.ActionTimeout
+
+    while State.Running and tick() - startedAt < timeoutSeconds do
+        local currentMap = getMap()
+        local queuePadsPresent = workspace:FindFirstChild("QueuePads") ~= nil
+        local activeHeistMap = isActiveHeistMap(currentMap)
+
+        -- QueuePads is the authoritative lobby marker. A generic/stale Map
+        -- instance must not be mistaken for the next heist.
+        if allowLobby and queuePadsPresent and not activeHeistMap then
+            return true, "lobby"
+        end
+
+        -- A transition to a heist is accepted only after the expected heist
+        -- runtime structure exists and the lobby queue has gone away.
+        if activeHeistMap and not queuePadsPresent then
+            if previousMap then
+                if currentMap ~= previousMap then
+                    return true, "map_replaced"
+                end
+                return true, "map_restarted"
+            end
+            return true, "new_map"
+        end
+
+        task.wait(0.25)
+    end
+
+    return false, "transition_timeout"
+end
+
+local function detectPhase()
+    local map = getMap()
+    local queuePads = workspace:FindFirstChild("QueuePads")
+
+    -- In this game, QueuePads is present in the lobby. It takes precedence
+    -- over a generic Workspace.Map object that may still exist there.
+    if queuePads then
+        return "lobby"
+    end
+
+    if map and map:GetAttribute("Finished") == true then
+        return "match_results"
+    end
+
+    if isActiveHeistMap(map) then
+        return "heist"
+    end
+
+    if hasMatchResultsGui() then
+        return "match_results"
+    end
+
+    if LP:GetAttribute("TeleportTimerTarget") ~= nil then
+        return "transition"
+    end
+
+    -- A Map without the heist runtime markers is still loading or stale; do
+    -- not start the farming sequence against it.
+    if map then
+        return "transition"
+    end
+
+    return "unknown"
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- WAIT FOR HEIST READY (V0.9.2 optimizations baked in)
+-- ═══════════════════════════════════════════════════════════════
+
+local function waitForHeistReady(timeout)
+    local t0 = tick()
+    local lastSkipAttempt = 0
+    local notBusySince = nil
+    local printedBusy = false
+
+    while tick() - t0 < (timeout or 120) do
+        if not State.Running then return false end
+
+        local map = getMap()
+        if workspace:FindFirstChild("QueuePads") or not isActiveHeistMap(map) then
+            notBusySince = nil; task.wait(0.3); continue
+        end
+
+        -- Intro/loading active
+        if isHeistBusy() then
+            notBusySince = nil
+            if not printedBusy then
+                print("[AUTO] Intro/loading active")
+                printedBusy = true
+            end
+            -- V0.9.2: only fire skip when intro is actually active (not just loading)
+            if Config.AutoSkipIntro and isIntroActive() and tick() - lastSkipAttempt > 1.0 then
+                if trySkipIntro() then
+                    print("[AUTO] Fired SkipEvent")
+                end
+                lastSkipAttempt = tick()
+            end
+            task.wait(0.3); continue
+        end
+
+        -- Not busy — check for steal prompts + stability
+        local sf = map:FindFirstChild("StealableItems")
+        local hasPrompts = false
+        if sf then
+            for _, d in ipairs(sf:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d.Name == "StealPrompt" then
+                    hasPrompts = true; break
+                end
+            end
+        end
+
+        if hasPrompts then
+            if not notBusySince then notBusySince = tick() end
+            if tick() - notBusySince > 2 then
+                print(string.format("[AUTO] Heist ready (waited %.1fs)", tick() - t0))
+                task.wait(0.3)
+                return true
+            end
+        else
+            notBusySince = nil
+        end
+        task.wait(0.3)
+    end
+    print("[AUTO] waitForHeistReady timeout")
+    return false
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- NOCLIP + HOVER
+-- ═══════════════════════════════════════════════════════════════
+
+local function setNoclip(char)
+    local saved = {}
+    if not char then return saved end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            saved[part] = part.CanCollide
+            pcall(function() part.CanCollide = false end)
+        end
+    end
+    return saved
+end
+
+local function restoreNoclip(saved)
+    if not saved then return end
+    for part, val in pairs(saved) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = val end)
+        end
+    end
+end
+
+local function applyHover(hrp, targetPos)
+    local att = hrp:FindFirstChild("HoverAtt")
+    if not att then
+        att = Instance.new("Attachment"); att.Name = "HoverAtt"; att.Parent = hrp
+    end
+    local old = hrp:FindFirstChild("HoverAP")
+    if old then old:Destroy() end
+    local ap = Instance.new("AlignPosition")
+    ap.Name = "HoverAP"
+    ap.Attachment0 = att
+    ap.Mode = Enum.PositionAlignmentMode.OneAttachment
+    ap.Position = targetPos
+    ap.MaxForce = 50000
+    ap.MaxVelocity = 1000
+    ap.Responsiveness = 150
+    ap.ApplyAtCenterOfMass = true
+    ap.Parent = hrp
+end
+
+local function removeHover(hrp)
+    if not hrp then return end
+    local ap = hrp:FindFirstChild("HoverAP")
+    if ap then pcall(function() ap:Destroy() end) end
+    local att = hrp:FindFirstChild("HoverAtt")
+    if att then pcall(function() att:Destroy() end) end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- CLEARERS
 -- ═══════════════════════════════════════════════════════════════
 
 local function breakParts(parts, label)
-    local bw = getBreakWindowRemote()
-    if not bw then return 0, "no_remote" end
-    local count = 0
-    local susStart = getSUS()
+    local bw = getBreakWindowRemote(); if not bw then return 0, "no_remote" end
+    local count = 0; local susStart = getSUS()
     for _, part in ipairs(parts) do
-        if getSUS() > State.SUSPauseThreshold then
+        if getSUS() > 25 then
             print(string.format("[AUTO] ⚠ SUS %.1f during %s — pausing", getSUS(), label))
-            while getSUS() > State.SUSPauseThreshold and getMap() do task.wait(1.5) end
+            while getSUS() > 25 and getMap() do task.wait(1.5) end
             if not getMap() then return count, "map_gone" end
         end
         if part:IsA("BasePart") then
             pcall(function() bw:FireServer(part) end)
             count = count + 1
-            if State.BreakBatch > 0 and count % State.BreakBatch == 0 then task.wait(State.BatchWait) end
+            if count % 20 == 0 then task.wait(0.01) end
         end
     end
-    print(string.format("[AUTO] Cleared %d %s | SUS %.1f→%.1f", count, label, susStart, getSUS()))
+    print(string.format("[AUTO] Cleared %d %s", count, label))
     return count, "ok"
 end
 
 local function killAllGuards()
-    local m = getMap(); if not m then return 0, "no_map" end
-    local f = m:FindFirstChild("NPCS"); if not f then return 0, "no_folder" end
+    local m = getMap(); if not m then return 0 end
+    local f = m:FindFirstChild("NPCS"); if not f then return 0 end
     local all = {}
     for _, guard in ipairs(f:GetChildren()) do
         if guard:IsA("Model") then
@@ -242,8 +708,8 @@ local function killAllGuards()
 end
 
 local function breakAllDoors()
-    local m = getMap(); if not m then return 0, "no_map" end
-    local f = m:FindFirstChild("Doors"); if not f then return 0, "no_folder" end
+    local m = getMap(); if not m then return 0 end
+    local f = m:FindFirstChild("Doors"); if not f then return 0 end
     local all = {}
     for _, door in ipairs(f:GetChildren()) do
         if door:IsA("Model") then
@@ -256,8 +722,8 @@ local function breakAllDoors()
 end
 
 local function breakAllCameras()
-    local m = getMap(); if not m then return 0, "no_map" end
-    local f = m:FindFirstChild("Cameras"); if not f then return 0, "no_folder" end
+    local m = getMap(); if not m then return 0 end
+    local f = m:FindFirstChild("Cameras"); if not f then return 0 end
     local all = {}
     for _, cam in ipairs(f:GetChildren()) do
         if cam:IsA("Model") then
@@ -270,20 +736,19 @@ local function breakAllCameras()
 end
 
 local function breakAllGlass()
-    local m = getMap(); if not m then return 0, "no_map" end
-    local f = m:FindFirstChild("BreakableGlass"); if not f then return 0, "no_folder" end
+    local m = getMap(); if not m then return 0 end
+    local f = m:FindFirstChild("BreakableGlass"); if not f then return 0 end
     return breakParts(f:GetChildren(), "glass")
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- REACH CHECK (mirrors PromptPriority exactly)
+-- STEAL LOGIC
 -- ═══════════════════════════════════════════════════════════════
 
 local function isItemInPromptReach(part, itemModel, char)
     local head = char:FindFirstChild("Head")
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if not head or not hrp then return false end
-
     local itemPos = getItemPivotPosition(itemModel, part)
     if (itemPos - hrp.Position).Magnitude > 11 then return false end
 
@@ -299,13 +764,8 @@ local function isItemInPromptReach(part, itemModel, char)
     return hit == nil
 end
 
--- ═══════════════════════════════════════════════════════════════
--- STEAL
--- ═══════════════════════════════════════════════════════════════
-
 local function findPrompts()
-    local folder = getStealFolder()
-    if not folder then return {} end
+    local folder = getStealFolder(); if not folder then return {} end
     local out = {}
     for _, d in ipairs(folder:GetDescendants()) do
         if d:IsA("ProximityPrompt") and d.Name == "StealPrompt" then table.insert(out, d) end
@@ -314,35 +774,67 @@ local function findPrompts()
 end
 
 local function scorePrompt(prompt)
-    local parent = prompt.Parent
-    if not parent then return nil end
+    local parent = prompt.Parent; if not parent then return nil end
     local diamond = isDiamondPrompt(prompt)
     local worth = promptWorth(prompt)
     if worth == nil and not diamond then return nil end
     worth = worth or 0
-    if not diamond and worth < State.MinWorth then return nil end
-    local hold = prompt.HoldDuration or 0
-    if hold <= 0 then hold = 0.2 end
-    local score = diamond and State.GemScore or (worth / hold)
-    if not diamond and score < State.MinScore then return nil end
+    if not diamond and worth < Config.MinWorth then return nil end
+    local hold = prompt.HoldDuration or 0; if hold <= 0 then hold = 0.2 end
+    local score
+    if diamond then
+        score = Config.PrioritizeGems and 1e9 or (worth / hold)
+    else
+        score = worth / hold
+    end
     return score, worth, hold
 end
 
 local function pickBestPrompt()
     local best, bs, bw, bh = nil, -math.huge, 0, 0
+    local bestSortKey = -math.huge
     for _, p in ipairs(findPrompts()) do
         local fails = State.FailCounts[p] or 0
-        if fails < State.MaxFailsPerItem then
+        if fails < Config.MaxFailsPerItem then
             local s, w, h = scorePrompt(p)
-            if s and s > bs then best, bs, bw, bh = p, s, w, h end
+            if s then
+                local sortKey
+                if Config.SortBy == "worth_high" then sortKey = w
+                elseif Config.SortBy == "worth_low" then sortKey = -w
+                else sortKey = s end
+                if sortKey > bestSortKey then
+                    best, bs, bw, bh = p, s, w, h
+                    bestSortKey = sortKey
+                end
+            end
         end
     end
     return best, bs, bw, bh
 end
 
+local function countOtherPromptsNearby(targetPrompt, radius)
+    local tp = getPromptPart(targetPrompt); if not tp then return 0 end
+    local targetPos = tp.Position
+    local count = 0
+    local roots = { workspace.Map, workspace:FindFirstChild("ChristmasPickups"), workspace:FindFirstChild("ElectricBox") }
+    for _, root in ipairs(roots) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d ~= targetPrompt and d.Enabled then
+                    local op = getPromptPart(d)
+                    if op and (op.Position - targetPos).Magnitude <= radius then
+                        count = count + 1
+                        if count > 1 then return count end
+                    end
+                end
+            end
+        end
+    end
+    return count
+end
+
 local function disableOtherPrompts(targetPrompt, radius)
-    local tp = getPromptPart(targetPrompt)
-    if not tp then return {} end
+    local tp = getPromptPart(targetPrompt); if not tp then return {} end
     local targetPos = tp.Position
     local disabled = {}
     local roots = { workspace.Map, workspace:FindFirstChild("ChristmasPickups"), workspace:FindFirstChild("ElectricBox") }
@@ -376,8 +868,7 @@ end
 
 local function alignCamera(pos)
     local cam = workspace.CurrentCamera
-    local char = getChar()
-    if not cam or not char then return nil, nil end
+    local char = getChar(); if not cam or not char then return nil, nil end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local camPos = hrp and (hrp.Position + Vector3.new(0, 2, 0)) or pos
     local savedType, savedCFrame = cam.CameraType, cam.CFrame
@@ -389,59 +880,76 @@ local function alignCamera(pos)
 end
 
 local function restoreCamera(savedType, savedCFrame)
-    local cam = workspace.CurrentCamera
-    if not cam then return end
+    local cam = workspace.CurrentCamera; if not cam then return end
     pcall(function()
         if savedCFrame then cam.CFrame = savedCFrame end
         cam.CameraType = savedType or Enum.CameraType.Custom
     end)
 end
 
-local function attemptSteal(prompt, name, hold)
-    local parent = prompt.Parent
-    if not parent then return false, "no_parent" end
-    local part = getPromptPart(prompt)
-    if not part then return false, "no_part" end
-    local char = getChar()
-    if not char then return false, "no_char" end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return false, "no_hrp" end
+local function buildCandidates(tier, itemPos, partPos, look, parent)
+    if tier == 0 then
+        return {
+            {cf = CFrame.new(partPos + look * 2 + Vector3.new(0, 0.5, 0)), camTarget = partPos, label = "pdir_2_0", skipReach = true},
+            {cf = CFrame.new(partPos + look * 3 + Vector3.new(0, 0.5, 0)), camTarget = partPos, label = "pdir_3_0", skipReach = true},
+            {cf = CFrame.new(partPos + look * 2 + Vector3.new(0, 2, 0)),   camTarget = partPos, label = "pdir_2_2", skipReach = true},
+            {cf = CFrame.new(partPos + look * 5 + Vector3.new(0, 1, 0)),   camTarget = partPos, label = "pdir_5_1", skipReach = true},
+        }
+    elseif tier == 1 then
+        return {
+            {cf = CFrame.new(itemPos + Vector3.new(0, 0.5, 0)), camTarget = itemPos, label = "atpivot", skipReach = true},
+            {cf = CFrame.new(itemPos + Vector3.new(0, 2, 0)),   camTarget = itemPos, label = "2_above"},
+            {cf = CFrame.new(itemPos + look * 2),                camTarget = itemPos, label = "2_front"},
+            {cf = CFrame.new(itemPos - look * 2),                camTarget = itemPos, label = "2_back"},
+        }
+    elseif tier == 2 then
+        return {
+            {cf = CFrame.new(itemPos + Vector3.new(0, 5, 0)), camTarget = itemPos, label = "5_above"},
+            {cf = CFrame.new(itemPos + look * 5),              camTarget = itemPos, label = "5_front"},
+            {cf = CFrame.new(itemPos - look * 5),              camTarget = itemPos, label = "5_back"},
+        }
+    elseif tier == 3 then
+        return {
+            {cf = CFrame.new(itemPos + Vector3.new(0, 8, 0)), camTarget = itemPos, label = "8_above"},
+            {cf = CFrame.new(itemPos + look * 8),              camTarget = itemPos, label = "8_front"},
+            {cf = CFrame.new(itemPos - look * 8),              camTarget = itemPos, label = "8_back"},
+        }
+    elseif tier == 4 then
+        if parent and parent:IsA("Model") then
+            local ok, size = pcall(function() return parent:GetExtentsSize() end)
+            if ok and size then
+                local yUp = size.Y / 2 + 3
+                local xOut = math.max(size.X, size.Z) / 2 + 3
+                return {
+                    {cf = CFrame.new(itemPos + Vector3.new(0, yUp, 0)), camTarget = itemPos, label = "bbox_above"},
+                    {cf = CFrame.new(itemPos + look * xOut),             camTarget = itemPos, label = "bbox_front"},
+                    {cf = CFrame.new(itemPos - look * xOut),             camTarget = itemPos, label = "bbox_back"},
+                }
+            end
+        end
+        return {}
+    end
+    return {}
+end
 
-    -- ─── ANCHOR the HRP — this is the actual freeze ───
-    pcall(function() hrp.Anchored = true end)
+local function setupForCandidate(prompt, part, parent, cand)
+    local char = getChar(); if not char then return nil, "no_char" end
+    local hrp = char:FindFirstChild("HumanoidRootPart"); if not hrp then return nil, "no_hrp" end
 
-    -- ─── Build closer candidates (1–3 studs) ───
-    local basePos = getItemPivotPosition(parent, part)  -- use pivot for placement too
-    local look = part.CFrame.LookVector
-    local itemModel = prompt.Parent
-    local candidates = {
-        {cf = CFrame.new(basePos + Vector3.new(0, 2, 0)),           label = "above2"},
-        {cf = CFrame.new(basePos + look * 2),                        label = "front2"},
-        {cf = CFrame.new(basePos - look * 2),                        label = "back2"},
-        {cf = CFrame.new(basePos + Vector3.new(0, 1, 0)),           label = "above1"},
-        {cf = CFrame.new(basePos + look * 1),                        label = "front1"},
-        {cf = CFrame.new(basePos - look * 1),                        label = "back1"},
-        {cf = CFrame.new(basePos + Vector3.new(0, 3, 0)),           label = "above3"},
-        {cf = CFrame.new(basePos + look * 3),                        label = "front3"},
-        {cf = CFrame.new(basePos - look * 3),                        label = "back3"},
-    }
+    local state = { char = char, hrp = hrp, savedNoclip = nil, savedType = nil, savedCFrame = nil, disabled = {} }
 
-    -- ─── Iterate candidates with reach test (task.wait for weld propagation) ───
-    local chosen = candidates[1]
-    for _, cand in ipairs(candidates) do
-        pcall(function() hrp.CFrame = cand.cf end)
-        task.wait()  -- 1 frame for Head to follow HRP via weld
-        if isItemInPromptReach(part, itemModel, char) then
-            chosen = cand
-            break
+    state.savedNoclip = setNoclip(char)
+    pcall(function() hrp.CFrame = cand.cf end)
+    applyHover(hrp, cand.cf.Position)
+    task.wait(Config.SettleAfterTp)
+
+    if not cand.skipReach then
+        if not isItemInPromptReach(part, parent, char) then
+            removeHover(hrp); restoreNoclip(state.savedNoclip)
+            return nil, "unreachable_" .. cand.label
         end
     end
 
-    -- We're already at chosen.cf (last iteration set it) — but re-set for safety
-    pcall(function() hrp.CFrame = chosen.cf end)
-    task.wait()
-
-    -- ─── Setup prompt ───
     pcall(function() prompt:SetAttribute("SightCheck", false) end)
     pcall(function() prompt:SetAttribute("PriorityMuted", nil) end)
     pcall(function()
@@ -450,86 +958,201 @@ local function attemptSteal(prompt, name, hold)
         if prompt.MaxActivationDistance < 10 then prompt.MaxActivationDistance = 12 end
     end)
 
-    -- Align camera to item's PIVOT position (matches PromptPriority scoring)
-    local savedType, savedCFrame = alignCamera(basePos)
-    task.wait(State.CameraAlignWait)
+    state.savedType, state.savedCFrame = alignCamera(cand.camTarget)
+    task.wait(Config.CameraAlignWait)
 
-    local disabled = disableOtherPrompts(prompt, State.DisableOtherRadius)
-    if #disabled > 0 then task.wait(State.DisableWait) end
-
-    -- Final state re-check right before E press (races with PromptPriority heartbeat)
-    pcall(function()
-        if prompt:GetAttribute("PriorityMuted") == true then
-            prompt:SetAttribute("PriorityMuted", nil)
-        end
-        if prompt.MaxActivationDistance == 0 then
-            prompt.MaxActivationDistance = 12
-        end
-        if not prompt.Enabled then
-            prompt.Enabled = true
-        end
-        if prompt.RequiresLineOfSight then
-            prompt.RequiresLineOfSight = false
-        end
-        if prompt:GetAttribute("SightCheck") ~= false then
-            prompt:SetAttribute("SightCheck", false)
-        end
-    end)
-
-    local function cleanup()
-        restorePrompts(disabled)
-        restoreCamera(savedType, savedCFrame)
-        if hrp and hrp.Parent then
-            pcall(function() hrp.Anchored = false end)
-        end
+    local nearby = countOtherPromptsNearby(prompt, 20)
+    if nearby > 0 then
+        state.disabled = disableOtherPrompts(prompt, 20)
+        if #state.disabled > 0 then task.wait(Config.DisableWait) end
     end
 
+    pcall(function()
+        if prompt:GetAttribute("PriorityMuted") == true then prompt:SetAttribute("PriorityMuted", nil) end
+        if prompt.MaxActivationDistance == 0 then prompt.MaxActivationDistance = 12 end
+        if not prompt.Enabled then prompt.Enabled = true end
+        if prompt.RequiresLineOfSight then prompt.RequiresLineOfSight = false end
+        if prompt:GetAttribute("SightCheck") ~= false then prompt:SetAttribute("SightCheck", false) end
+    end)
+
+    return state, "ready"
+end
+
+local function doStealPress(prompt, parent, hold, cand)
     local beforeItems = LP:GetAttribute("CurrentStolenItems") or 0
     local beforeGems  = LP:GetAttribute("CurrentStolenGems") or 0
     local beforeWorth = LP:GetAttribute("CurrentStolenWorth") or 0
-    local keyCode = prompt.KeyboardKeyCode
+    local function gotGrant()
+        return (LP:GetAttribute("CurrentStolenItems") or 0) > beforeItems
+            or (LP:GetAttribute("CurrentStolenGems") or 0) > beforeGems
+            or (LP:GetAttribute("CurrentStolenWorth") or 0) > beforeWorth
+    end
 
+    local keyCode = prompt.KeyboardKeyCode
+    local pressTime = tick()
     lastHoldBegan = nil
     pcall(function() VIM:SendKeyEvent(true, keyCode, false, game) end)
-    task.wait(0.35)
-    local focused = lastHoldBegan
-    if focused and focused ~= prompt then
-        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
-        cleanup()
-        local nm = focused.Parent and focused.Parent.Name or "?"
-        return false, "wrong_focus:" .. nm .. "_" .. chosen.label
-    end
-    if not focused then
-        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
-        cleanup()
-        return false, "no_focus_" .. chosen.label
+
+    local focused = nil
+    local focusEnd = tick() + 0.35
+    while tick() < focusEnd do
+        task.wait(0.02)
+        if lastHoldBegan then focused = lastHoldBegan; break end
     end
 
-    local remaining = hold + 0.2 - 0.35
+    if not focused then
+        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+        return false, "no_focus_" .. cand.label, false
+    end
+    if focused ~= prompt then
+        pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
+        local nm = focused.Parent and focused.Parent.Name or "?"
+        return false, "wrong_focus:" .. nm .. "_" .. cand.label, false
+    end
+
+    local elapsed = tick() - pressTime
+    local remaining = hold + Config.HoldMargin - elapsed
     if remaining > 0 then task.wait(remaining) end
     pcall(function() VIM:SendKeyEvent(false, keyCode, false, game) end)
 
-    local t0 = tick()
-    while tick() - t0 < State.GrantTimeout do
-        local nowItems = LP:GetAttribute("CurrentStolenItems") or 0
-        local nowGems  = LP:GetAttribute("CurrentStolenGems") or 0
-        local nowWorth = LP:GetAttribute("CurrentStolenWorth") or 0
-        if nowItems > beforeItems or nowGems > beforeGems or nowWorth > beforeWorth then
-            cleanup()
-            return true, "ok_" .. chosen.label
+    if AnimateStealingRemote then
+        local startEvt = nil
+        local startDeadline = tick() + Config.StartWait
+        while tick() < startDeadline do
+            for _, ev in ipairs(stealEvents) do
+                if ev.started and ev.t >= pressTime then
+                    local it = ev.item
+                    if it == parent
+                       or (it and parent and it:IsDescendantOf(parent))
+                       or (parent and it and parent:IsDescendantOf(it)) then
+                        startEvt = ev; break
+                    end
+                end
+            end
+            if startEvt then break end
+            if gotGrant() then return true, "ok_attr_" .. cand.label, false end
+            task.wait(0.05)
         end
-        task.wait(0.05)
+
+        if not startEvt then
+            local t0 = tick()
+            while tick() - t0 < 2 do
+                if gotGrant() then return true, "ok_attr_" .. cand.label, false end
+                task.wait(0.05)
+            end
+            return false, "no_start_" .. cand.label, false
+        end
+
+        local endDeadline = tick() + ((startEvt.duration > 0) and startEvt.duration or hold) + Config.EndExtra
+        while tick() < endDeadline do
+            for _, ev in ipairs(stealEvents) do
+                if (not ev.started) and ev.t >= startEvt.t then
+                    if ev.success then return true, "ok_" .. cand.label, false
+                    else
+                        local abortT = tick(); local dt = abortT - pressTime
+                        local stat = State.AbortStats[parent.Name] or {count = 0, totalDt = 0}
+                        stat.count = stat.count + 1; stat.totalDt = stat.totalDt + dt
+                        State.AbortStats[parent.Name] = stat
+                        return false, string.format("aborted_%s_t%.2f", cand.label, dt), true
+                    end
+                end
+            end
+            if gotGrant() then return true, "ok_attr_" .. cand.label, false end
+            task.wait(0.05)
+        end
+        return false, "no_grant_" .. cand.label, false
+    else
+        local deadline = tick() + hold + Config.GrantFallback
+        while tick() < deadline do
+            if gotGrant() then return true, "ok_" .. cand.label, false end
+            task.wait(0.1)
+        end
+        return false, "no_grant_" .. cand.label, false
+    end
+end
+
+local function cleanupState(state)
+    if not state then return end
+    if state.savedNoclip and state.hrp then
+        pcall(function() removeHover(state.hrp) end)
+        restoreNoclip(state.savedNoclip)
+    end
+    if state.disabled and #state.disabled > 0 then restorePrompts(state.disabled) end
+    if state.savedType ~= nil or state.savedCFrame ~= nil then
+        restoreCamera(state.savedType, state.savedCFrame)
+    end
+end
+
+local function attemptSteal(prompt, name, hold)
+    local parent = prompt.Parent; if not parent then return false, "no_parent" end
+    local part = getPromptPart(prompt); if not part then return false, "no_part" end
+    local char = getChar(); if not char then return false, "no_char" end
+
+    local itemPos = getItemPivotPosition(parent, part)
+    local partPos = part.Position
+    local look = part.CFrame.LookVector
+
+    local bucket = sizeBucket(parent)
+    local cacheKey = name .. ":" .. bucket
+
+    local tierOrder
+    if isLargeModel(parent) then tierOrder = {0, 1, 2, 3, 4}
+    else tierOrder = {1, 2, 3, 4} end
+
+    local wt = State.WorkingTier[cacheKey]
+    if wt then
+        for i, t in ipairs(tierOrder) do
+            if t == wt then table.remove(tierOrder, i); table.insert(tierOrder, 1, wt); break end
+        end
     end
 
-    cleanup()
-    return false, "no_grant_" .. chosen.label
+    local lastReason = "no_candidates"
+    for _, tier in ipairs(tierOrder) do
+        local candidates = buildCandidates(tier, itemPos, partPos, look, parent)
+        for _, cand in ipairs(candidates) do
+            if not State.Running then return false, "stopped" end
+            if isCaught() or isDead() then return false, "caught_or_dead" end
+            if not getMap() then return false, "map_gone" end
+
+            local state, setupReason = setupForCandidate(prompt, part, parent, cand)
+            if not state then lastReason = setupReason
+            else
+                local ok, reason, isAbort = doStealPress(prompt, parent, hold, cand)
+
+                local retryCount = 0
+                while not ok and isAbort and retryCount < 2 and Config.FastAbortRetry do
+                    retryCount = retryCount + 1
+                    task.wait(0.15)
+                    if isCaught() or isDead() or not getMap() then break end
+                    pcall(function()
+                        prompt.Enabled = true
+                        if prompt.MaxActivationDistance < 10 then prompt.MaxActivationDistance = 12 end
+                        if prompt:GetAttribute("SightCheck") ~= false then prompt:SetAttribute("SightCheck", false) end
+                    end)
+                    ok, reason, isAbort = doStealPress(prompt, parent, hold, cand)
+                end
+
+                cleanupState(state)
+
+                if ok then
+                    if State.WorkingTier[cacheKey] ~= tier then
+                        State.WorkingTier[cacheKey] = tier
+                    end
+                    return true, reason
+                end
+                lastReason = reason
+                if reason:find("no_grant") or reason:find("^aborted_") then
+                    return false, reason
+                end
+            end
+        end
+    end
+    return false, lastReason
 end
 
 local function depositItems()
-    local tp = getTouchPart()
-    if not tp then return false, "no_touchpart" end
-    local char = getChar()
-    if not char then return false, "no_char" end
+    local tp = getTouchPart(); if not tp then return false, "no_touchpart" end
+    local char = getChar(); if not char then return false, "no_char" end
     local before = getBagScale()
     if before <= 0 then return true, "already_empty" end
 
@@ -538,9 +1161,8 @@ local function depositItems()
     pcall(function() char.HumanoidRootPart.CFrame = tp.CFrame + Vector3.new(0, 0.3, 0) end)
     task.wait(0.3)
 
-    local t0 = tick()
-    local wiggled = false
-    while tick() - t0 < State.DepositWait do
+    local t0 = tick(); local wiggled = false
+    while tick() - t0 < 3.0 do
         local now = getBagScale()
         if now < before * 0.5 then return true, string.format("deposited %.2f→%.2f", before, now) end
         if not wiggled and tick() - t0 > 1 then
@@ -559,75 +1181,82 @@ end
 local function runStealLoop(phaseLabel)
     print(string.format("[AUTO] ═══ STEALING (%s) ═══", phaseLabel))
     local lastReportedRobbery = -1
+    local lastIterSucceeded = false
+
     while State.Running do
-        task.wait(0.3)
-        if not getChar() then task.wait(1); continue end
+        if not lastIterSucceeded then task.wait(Config.LoopWait) end
+        lastIterSucceeded = false
+
+        if not getChar() then task.wait(0.3); continue end
         if isCaught() then print("[AUTO] CAUGHT"); return "caught" end
         if isDead()   then print("[AUTO] DEAD");   return "dead" end
         if not getMap() then print("[AUTO] Map gone"); return "map_gone" end
         if isFinished() then print("[AUTO] Map.Finished"); return "finished" end
 
         local robbery = getRobberyPercent()
+        State.CurrentRobbery = robbery
+        State.CurrentSUS = getSUS()
         if robbery ~= lastReportedRobbery and robbery % 10 == 0 then
             lastReportedRobbery = robbery
             print(string.format("[AUTO] Robbery: %d%%", robbery))
         end
-        if robbery >= 100 then print("[AUTO] ROBBERY 100% — steal loop done"); return "robbery_100" end
+        if robbery >= 100 then print("[AUTO] ROBBERY 100%"); return "robbery_100" end
 
         local sus = getSUS()
-        if sus > State.MaxSUS then print(string.format("[AUTO] SUS %.1f — waiting", sus)); task.wait(2); continue end
+        if sus > Config.MaxSUS then
+            print(string.format("[AUTO] SUS %.1f — waiting", sus)); task.wait(2); continue
+        end
         if getNoticeState() ~= nil then
-            print("[AUTO] Noticed (" .. tostring(getNoticeState()) .. ") — backing off")
-            task.wait(State.NoticeCooldown); continue
+            print("[AUTO] Noticed — backing off")
+            task.wait(Config.NoticeCooldown); continue
         end
 
         local bag = getBagScale()
-        if bag >= State.MaxBagScale then
+        if bag >= Config.MaxBagScale then
             print(string.format("[AUTO] Bag %.2f — depositing", bag))
             local ok, msg = depositItems()
-            if ok then State.Deposits = State.Deposits + 1; print(string.format("[AUTO] Deposit #%d | %s", State.Deposits, msg))
+            if ok then State.Deposits = State.Deposits + 1
+                print(string.format("[AUTO] Deposit #%d | %s", State.Deposits, msg))
             else print("[AUTO] DEPOSIT FAIL: " .. msg); task.wait(2) end
             continue
         end
 
         local best, score, worth, hold = pickBestPrompt()
         if not best then
-            print(string.format("[AUTO] No eligible targets in %s | robbery=%d%% prompts=%d", phaseLabel, getRobberyPercent(), #findPrompts()))
+            print(string.format("[AUTO] No eligible targets | robbery=%d%% prompts=%d", getRobberyPercent(), #findPrompts()))
             return "no_targets"
         end
 
-        local targetName  = best.Parent and best.Parent.Name or "?"
-        local failCount   = State.FailCounts[best] or 0
-        print(string.format("[AUTO] → %s | worth=%d hold=%.2f %.0f/s | fails=%d", targetName, worth, hold, score, failCount))
+        local targetName = best.Parent and best.Parent.Name or "?"
+        local failCount = State.FailCounts[best] or 0
 
         local ok, reason = attemptSteal(best, targetName, hold)
         if ok then
             State.Stolen = State.Stolen + 1
             State.SessionWorth = LP:GetAttribute("CurrentStolenWorth") or 0
             State.FailCounts[best] = 0
-            print(string.format("[AUTO] #%d stolen | worth=%d gems=%d bag=%.2f [%s]",
-                State.Stolen, State.SessionWorth, LP:GetAttribute("CurrentStolenGems") or 0, getBagScale(), reason))
+            print(string.format("[AUTO] #%d %s stolen | worth=%d gems=%d bag=%.2f [%s]",
+                State.Stolen, targetName, State.SessionWorth,
+                LP:GetAttribute("CurrentStolenGems") or 0, getBagScale(), reason))
+            lastIterSucceeded = true
         else
             State.Failures = State.Failures + 1
             State.FailCounts[best] = failCount + 1
-            print("[AUTO] FAIL: " .. targetName .. " (" .. (failCount+1) .. "/" .. State.MaxFailsPerItem .. ") reason=" .. tostring(reason))
+            print("[AUTO] FAIL: " .. targetName .. " (" .. (failCount+1) .. "/" .. Config.MaxFailsPerItem .. ") reason=" .. tostring(reason))
         end
     end
     return "stopped"
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- SEATING + ESCAPE (unchanged from V0.7.9)
+-- SEATING + ESCAPE
 -- ═══════════════════════════════════════════════════════════════
 
 local function sitOnSeat()
     local seats = getAllSeats()
     if #seats == 0 then return false, "no_seats" end
-    print(string.format("[AUTO] Seating — %d seats available", #seats))
-    local char = getChar()
-    if not char then return false, "no_char" end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum then return false, "no_humanoid" end
+    local char = getChar(); if not char then return false, "no_char" end
+    local hum = char:FindFirstChildOfClass("Humanoid"); if not hum then return false, "no_humanoid" end
 
     local function aborted()
         if not State.Running then return "stopped" end
@@ -642,7 +1271,7 @@ local function sitOnSeat()
         if isVanSeated() then return true, "seated_p1_" .. i end
         if seat.Occupant == nil and seat.Parent and not seat.Disabled then
             pcall(function() seat:Sit(hum) end)
-            task.wait(State.SeatSitDelay)
+            task.wait(0.15)
             if isVanSeated() or seat.Occupant == hum then return true, "seated_p1_" .. i end
         end
     end
@@ -654,32 +1283,11 @@ local function sitOnSeat()
             pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame + Vector3.new(0, 1, 0) end)
             task.wait(0.1)
             pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame end)
-            task.wait(State.SeatTpDelay)
+            task.wait(0.2)
             if isVanSeated() or seat.Occupant == hum then return true, "seated_p2_" .. i end
             pcall(function() seat:Sit(hum) end)
             task.wait(0.1)
             if isVanSeated() or seat.Occupant == hum then return true, "seated_p2_sit_" .. i end
-        end
-    end
-
-    for cycle = 1, State.SeatMaxCycles do
-        local a = aborted(); if a then return false, a end
-        if isVanSeated() then return true, "seated_c" .. cycle end
-        for i, seat in ipairs(seats) do
-            local a2 = aborted(); if a2 then return false, a2 end
-            if isVanSeated() then return true, "seated_c" .. cycle .. "_" .. i end
-            if seat.Occupant == nil and seat.Parent then
-                pcall(function() char.HumanoidRootPart.CFrame = seat.CFrame end)
-                task.wait(0.25)
-                if isVanSeated() or seat.Occupant == hum then return true, "seated_c" .. cycle .. "_" .. i end
-                pcall(function() seat:Sit(hum) end)
-                task.wait(0.2)
-                if isVanSeated() or seat.Occupant == hum then return true, "seated_c" .. cycle .. "_sit_" .. i end
-            end
-        end
-        if cycle < State.SeatMaxCycles then
-            print(string.format("[AUTO] seat cycle %d/%d — retrying", cycle, State.SeatMaxCycles))
-            task.wait(0.2)
         end
     end
     return false, "not_seated"
@@ -689,9 +1297,9 @@ local function waitForMatchResultsOrLobby()
     print("[AUTO] Waiting for Match Results / lobby transition...")
     local t0 = tick()
     while tick() - t0 < 90 do
-        if hasMatchResultsGui() then print("[AUTO] Match Results screen detected"); return true, "match_results" end
-        if workspace:FindFirstChild("Map") == nil then print("[AUTO] Map gone — lobby"); return true, "map_gone" end
-        if LP:GetAttribute("LobbyCoinIntroFinished") == true then print("[AUTO] Lobby intro finished"); return true, "lobby" end
+        if hasMatchResultsGui() then return true, "match_results" end
+        if workspace:FindFirstChild("Map") == nil then return true, "map_gone" end
+        if LP:GetAttribute("LobbyCoinIntroFinished") == true then return true, "lobby" end
         task.wait(0.5)
     end
     return false, "timeout"
@@ -699,145 +1307,1535 @@ end
 
 local function escapeSequence()
     if isFinished() or hasMatchResultsGui() then
-        print("[AUTO] Round already finished — waiting for Match Results/lobby")
         return waitForMatchResultsOrLobby()
     end
 
     if getBagScale() > 0 then
         local ok, msg = depositItems()
-        if ok then State.Deposits = State.Deposits + 1; print(string.format("[AUTO] Final deposit #%d | %s", State.Deposits, msg)) end
+        if ok then State.Deposits = State.Deposits + 1
+            print(string.format("[AUTO] Final deposit #%d | %s", State.Deposits, msg)) end
     end
 
     if isFinished() or hasMatchResultsGui() then
-        print("[AUTO] Round finished after final deposit")
         return waitForMatchResultsOrLobby()
     end
 
-    print(string.format("[AUTO] Robbery %d%% — sitting on seat to leave", getRobberyPercent()))
-
+    print(string.format("[AUTO] Robbery %d%% — sitting on seat", getRobberyPercent()))
     local susT0 = tick()
     while getSUS() > 70 and tick() - susT0 < 10 do task.wait(0.5) end
 
     local seated, reason = sitOnSeat()
     if not seated then
-        print("[AUTO] Could not sit: " .. tostring(reason) .. " — waiting for timer end")
+        print("[AUTO] Could not sit: " .. tostring(reason))
         return waitForMatchResultsOrLobby()
     end
-    print("[AUTO] Seated (" .. tostring(reason) .. ") — waiting for LeaveVote == Ready")
 
     local readyT0 = tick()
     local voteFired = false
-    while tick() - readyT0 < State.ReadyWaitShort do
-        if isFinished() or hasMatchResultsGui() then
-            print("[AUTO] Round ended while waiting for Ready")
-            return waitForMatchResultsOrLobby()
-        end
-        if isCaught() then
-            print("[AUTO] Caught while seated")
-            return waitForMatchResultsOrLobby()
-        end
+    while tick() - readyT0 < 20 do
+        if isFinished() or hasMatchResultsGui() then return waitForMatchResultsOrLobby() end
+        if isCaught() then return waitForMatchResultsOrLobby() end
         local vote = getLeaveVote()
         if vote == "Ready" then
             local lnv = getLeaveNowRemote()
-            if lnv then
-                pcall(function() lnv:FireServer() end)
-                print("[AUTO] LeaveNowVote fired (Ready state)")
-                voteFired = true
-                break
-            else
-                return false, "no_leave_remote"
-            end
+            if lnv then pcall(function() lnv:FireServer() end); voteFired = true; break
+            else return false, "no_leave_remote" end
         end
         task.wait(0.3)
     end
 
     if not voteFired then
-        print("[AUTO] LeaveVote not Ready after " .. State.ReadyWaitShort .. "s — firing directly")
         local lnv = getLeaveNowRemote()
-        if lnv then
-            pcall(function() lnv:FireServer() end)
-            print("[AUTO] LeaveNowVote fired (direct)")
-        end
+        if lnv then pcall(function() lnv:FireServer() end) end
     end
 
     return waitForMatchResultsOrLobby()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- ROUND + MAIN
+-- HEIST SEQUENCE
 -- ═══════════════════════════════════════════════════════════════
 
-local function runOneRound()
+local function runHeistSequence()
     State.FailCounts = {}
     State.Stolen     = 0
     State.Deposits   = 0
     State.Failures   = 0
+    State.AbortStats = {}
+    State.LastHeistStart = tick()
 
-    print("[AUTO] ═══ PHASE 1: Killing guards ═══")
-    if State.KillGuards then killAllGuards() end
+    local ct0 = tick()
+    while tick() - ct0 < 30 do
+        if getChar() then break end
+        task.wait(0.5)
+    end
+    if not getChar() then print("[AUTO] No character — abort"); return end
 
-    print("[AUTO] ═══ PHASE 2: Breaking doors + cameras ═══")
-    if State.BreakDoors and getMap() then breakAllDoors() end
-    if State.BreakCameras and getMap() then breakAllCameras() end
+    if Config.KillGuards then
+        print("[AUTO] ═══ PHASE 1: Killing guards ═══")
+        killAllGuards()
+    end
+
+    if Config.BreakDoors or Config.BreakCameras then
+        print("[AUTO] ═══ PHASE 2: Doors + cameras ═══")
+        if Config.BreakDoors and getMap() then breakAllDoors() end
+        if Config.BreakCameras and getMap() then breakAllCameras() end
+    end
 
     local phase3Result = "skipped"
     if getMap() and not isFinished() then phase3Result = runStealLoop("pre-glass") end
 
-    if State.BreakGlass and State.Running and getMap()
+    if Config.BreakGlass and State.Running and getMap()
        and phase3Result ~= "caught" and phase3Result ~= "dead" and phase3Result ~= "map_gone"
        and phase3Result ~= "finished" and getRobberyPercent() < 100 then
         print("[AUTO] ═══ PHASE 4: Breaking glass ═══")
         breakAllGlass()
         task.wait(0.5)
-        print("[AUTO] Resetting fail counts — glass items now retryable")
         State.FailCounts = {}
         if getMap() and not isFinished() then runStealLoop("post-glass") end
     end
 
     if State.Running and getMap() and not isFinished() and not isCaught() and not isDead()
        and getRobberyPercent() < 100 then
-        print("[AUTO] Robbery <100% after post-glass — final retry pass")
+        print("[AUTO] Final retry pass")
         State.FailCounts = {}
         task.wait(0.5)
         runStealLoop("final-retry")
     end
 
+    State.LastHeistEnd = tick()
+
     if State.Running and getChar() and not isCaught() and not isDead() then
         print("[AUTO] ═══ PHASE 6: Escape ═══")
-        local ok, msg = escapeSequence()
-        print("[AUTO] Escape result: " .. tostring(msg))
+        escapeSequence()
     end
 
-    State.RoundsCompleted = State.RoundsCompleted + 1
-    print(string.format("[AUTO] ═══ ROUND %d COMPLETE | stolen=%d deposits=%d failures=%d ═══",
-        State.RoundsCompleted, State.Stolen, State.Deposits, State.Failures))
+    State.Rounds = State.Rounds + 1
+    SessionData.Rounds = State.Rounds
+    GlobalEnv[SessionKey] = SessionData
+    print(string.format("[AUTO] ═══ HEIST %d COMPLETE | stolen=%d deposits=%d failures=%d ═══",
+        State.Rounds, State.Stolen, State.Deposits, State.Failures))
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- LIFECYCLE HELPERS
+-- ═══════════════════════════════════════════════════════════════
+
+local function getRemotesFolder()
+    return RS:FindFirstChild("Remotes")
+end
+
+local function waitForLobbyReady(timeout)
+    local startedAt = tick()
+    while State.Running and tick() - startedAt < (timeout or Config.LobbyReadyTimeout) do
+        if getChar() and workspace:FindFirstChild("QueuePads") then
+            return true
+        end
+        task.wait(0.5)
+    end
+    return false
+end
+
+local function waitForLobbyTransition(timeout)
+    local startedAt = tick()
+    while State.Running and tick() - startedAt < (timeout or Config.ActionTimeout) do
+        local map = getMap()
+        if workspace:FindFirstChild("QueuePads") and not isActiveHeistMap(map) then
+            return true, "lobby"
+        end
+        task.wait(0.25)
+    end
+    return false, "lobby_transition_timeout"
+end
+
+local function invokeQuickMatch(source, previousMap)
+    local remotes = getRemotesFolder()
+    local quickMatch = remotes and remotes:FindFirstChild("QuickMatch")
+
+    if not quickMatch or not quickMatch:IsA("RemoteFunction") then
+        return false, "QuickMatch RemoteFunction missing"
+    end
+
+    print("[AUTO] Quick Match requested from " .. tostring(source))
+
+    -- Decompiled QuickMatchClient calls QuickMatch("Join"). A truthy first
+    -- server return means accepted; its client then expects teleport in ~15s.
+    State.LastTeleportFailure = nil
+    local completed = false
+    local result = {}
+
+    task.spawn(function()
+        result.CallOK, result.Accepted, result.Status, result.Detail = pcall(function()
+            return quickMatch:InvokeServer("Join")
+        end)
+        completed = true
+    end)
+
+    local startedAt = tick()
+    while State.Running and not completed
+        and tick() - startedAt < Config.QuickMatchInvokeWait do
+        local currentMap = getMap()
+        local queuePadsPresent = workspace:FindFirstChild("QueuePads") ~= nil
+        local activeHeistMap = isActiveHeistMap(currentMap)
+
+        if activeHeistMap and not queuePadsPresent then
+            if previousMap and currentMap == previousMap then
+                return true, "map_restarted_before_quickmatch_response"
+            elseif previousMap then
+                return true, "map_replaced_before_quickmatch_response"
+            else
+                return true, "heist_started_before_quickmatch_response"
+            end
+        end
+
+        if source == "results" and queuePadsPresent and not activeHeistMap then
+            return true, "lobby_transition_before_quickmatch_response"
+        end
+
+        local teleportFailure = State.LastTeleportFailure
+        if teleportFailure and teleportFailure.Time >= startedAt then
+            return false, "QuickMatch teleport failed: " .. tostring(teleportFailure.Message)
+        end
+
+        task.wait(0.1)
+    end
+
+    if not State.Running then
+        return false, "stopped"
+    end
+
+    if not completed then
+        print("[AUTO] Quick Match response delayed; observing transition")
+        local transitioned, reason = waitForLifecycleTransition(
+            previousMap,
+            Config.ActionTimeout,
+            source == "results"
+        )
+        if transitioned then
+            return true, reason
+        end
+        return false, "QuickMatch response timeout | " .. tostring(reason)
+    end
+
+    if not result.CallOK then
+        return false, "QuickMatch invoke error: " .. tostring(result.Accepted)
+    end
+
+    if result.Accepted ~= true then
+        return false, string.format(
+            "QuickMatch rejected | status=%s | detail=%s",
+            tostring(result.Status),
+            tostring(result.Detail)
+        )
+    end
+
+    print("[AUTO] Quick Match accepted | waiting for teleport/map transition")
+    local transitioned, reason = waitForLifecycleTransition(
+        previousMap,
+        Config.QuickMatchTransitionTimeout,
+        source == "results"
+    )
+
+    if transitioned then
+        return true, reason
+    end
+
+    local teleportFailure = State.LastTeleportFailure
+    if teleportFailure and teleportFailure.Time >= startedAt then
+        return false, "QuickMatch teleport failed: " .. tostring(teleportFailure.Message)
+    end
+
+    return false, "QuickMatch accepted but no transition within "
+        .. tostring(Config.QuickMatchTransitionTimeout) .. "s"
+end
+
+local function returnToLobby()
+    local remotes = getRemotesFolder()
+    local isPro = LP:GetAttribute("ReturnPro") == true
+    local leavePro = remotes and remotes:FindFirstChild("LeaveToProLobby")
+
+    if isPro and leavePro then
+        print("[AUTO] Returning to Pro lobby via LeaveToProLobby")
+        local ok, err = pcall(function()
+            leavePro:FireServer()
+        end)
+        if not ok then
+            return false, "LeaveToProLobby error: " .. tostring(err)
+        end
+        return waitForLobbyTransition(Config.ActionTimeout)
+    end
+
+    local TeleportService = game:GetService("TeleportService")
+    local lobbyPlaceId = (game.GameId ~= 9424506948) and 96168869671905 or 72039710523572
+    local teleportData = isPro and { ReturnPro = true } or nil
+
+    print("[AUTO] Returning to lobby | placeId=" .. tostring(lobbyPlaceId))
+    local ok, err = pcall(function()
+        TeleportService:Teleport(lobbyPlaceId, LP, teleportData)
+    end)
+
+    if not ok then
+        return false, "Teleport error: " .. tostring(err)
+    end
+
+    return waitForLobbyTransition(Config.ActionTimeout)
+end
+
+local function waitForHeistTransition(previousMap, timeout)
+    return waitForLifecycleTransition(previousMap, timeout or Config.ActionTimeout, true)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- MATCH RESULTS HANDLER
+-- Confirm EndCardsShown before sending any results action. Each results
+-- screen receives exactly one action; no duplicate PlayAgain votes.
+-- ═══════════════════════════════════════════════════════════════
+
+local function handleMatchResults()
+    if State.ResultsActionDone then
+        return false, "results_action_already_sent"
+    end
+
+    print("[AUTO] Waiting for EndCardsShown")
+    local finishedFrame = waitForResultsReady(Config.ResultsReadyTimeout)
+    if not finishedFrame then
+        return false, "results_not_ready"
+    end
+
+    if not State.Running then
+        return false, "stopped"
+    end
+
+    local previousMap = getMap()
+    local action = Config.AfterHeistAction or "Replay"
+    local actionOK, actionReason = false, "unknown_action"
+
+    -- Mark before invoking so a yielding/slow RemoteFunction cannot cause a
+    -- second request for this same results screen.
+    State.ResultsActionDone = true
+
+    if action == "Replay" then
+        local remotes = getRemotesFolder()
+        local playAgain = remotes and remotes:FindFirstChild("PlayAgain")
+
+        if playAgain and playAgain:IsA("RemoteEvent") then
+            print("[AUTO] Results action: Replay")
+            local sent, sendErr = pcall(function()
+                playAgain:FireServer("Replay")
+            end)
+
+            if sent then
+                actionOK, actionReason = waitForHeistTransition(previousMap, Config.ActionTimeout)
+            else
+                actionReason = "PlayAgain error: " .. tostring(sendErr)
+            end
+        else
+            actionReason = "PlayAgain RemoteEvent missing"
+        end
+
+    elseif action == "Quick Match" then
+        actionOK, actionReason = invokeQuickMatch("results", previousMap)
+
+    elseif action == "Lobby" then
+        actionOK, actionReason = returnToLobby()
+
+    else
+        actionReason = "unsupported AfterHeistAction: " .. tostring(action)
+    end
+
+    if actionOK then
+        State.HeistMap = nil
+        State.ResultsFallbackAt = 0
+        print("[AUTO] Results transition confirmed | " .. tostring(actionReason))
+        return true, actionReason
+    end
+
+    print("[AUTO] Results action did not transition | " .. tostring(actionReason))
+
+    if Config.ActionFallback == "Lobby" then
+        if action == "Lobby" then
+            -- The selected action already attempted the lobby transition;
+            -- retry it on the main-loop cooldown rather than firing twice.
+            State.ResultsFallbackAt = tick()
+            return false, "lobby_action_failed: " .. tostring(actionReason)
+        end
+
+        print("[AUTO] Applying ActionFallback=Lobby")
+        local lobbyOK, lobbyReason = returnToLobby()
+        if lobbyOK then
+            State.HeistMap = nil
+            State.ResultsFallbackAt = 0
+            print("[AUTO] Lobby fallback confirmed")
+            return true, lobbyReason
+        end
+
+        State.ResultsFallbackAt = tick()
+        return false, "lobby_fallback_failed: " .. tostring(lobbyReason)
+    end
+
+    State.Running = false
+    return false, "action_failed_and_fallback_stop: " .. tostring(actionReason)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- LOBBY PAD HELPERS
+-- IMPORTANT: PadsData's Lua table field `Model` points to the numbered
+-- workspace pad instance itself. It is NOT the child Instance named Model.
+-- Decompiled PadsData: u1[n].Model = workspace.QueuePads[n]
+-- Therefore all paths below start at QueuePads[n], e.g. .Refs.Enter.
+-- ═══════════════════════════════════════════════════════════════
+
+local function getPadRefs(pad)
+    if not pad then return nil end
+    return pad:FindFirstChild("Refs")
+end
+
+local function getPadQueueCount(pad)
+    local refs = getPadRefs(pad)
+    local ui = refs and refs:FindFirstChild("UI")
+    local billboard = ui and ui:FindFirstChild("BillboardGui")
+    local background = billboard and billboard:FindFirstChild("Background")
+    local queueLabel = background and background:FindFirstChild("Queue")
+
+    if not queueLabel or not (queueLabel:IsA("TextLabel") or queueLabel:IsA("TextButton")) then
+        return nil
+    end
+
+    local firstCount = tostring(queueLabel.Text):match("^%s*(%d+)%s*/")
+    return firstCount and tonumber(firstCount) or nil
+end
+
+local function getPadAvailability(pad)
+    if not pad or not pad.Parent then
+        return false, "pad_removed"
+    end
+
+    -- PadsData.refreshPadUI writes Occupied, HasHost and SelectedMap
+    -- directly onto the numbered QueuePads child (not its visual Model).
+    local occupiedRaw = pad:GetAttribute("Occupied")
+    local occupied = tonumber(occupiedRaw)
+    local hasHost = pad:GetAttribute("HasHost")
+    local mode = pad:GetAttribute("Mode")
+    local queueCount = getPadQueueCount(pad)
+
+    if mode == "CopsVsRobbers" then
+        return false, "unsupported_mode"
+    end
+    if hasHost == true then
+        return false, "has_host"
+    end
+    if occupied ~= nil and occupied > 0 then
+        return false, "occupied_" .. tostring(occupied)
+    end
+    if queueCount ~= nil and queueCount > 0 then
+        return false, "queue_" .. tostring(queueCount)
+    end
+
+    -- Require at least one affirmative empty signal. Avoid treating a pad
+    -- whose attributes/UI have not replicated yet as available.
+    if occupied == 0 then
+        return true, "Occupied=0"
+    end
+    if queueCount == 0 and hasHost ~= true then
+        return true, "UI queue=0"
+    end
+
+    return false, "availability_not_replicated"
+end
+
+local function scanEmptyPads()
+    local padsFolder = workspace:FindFirstChild("QueuePads")
+    if not padsFolder then
+        return nil, nil, 0, 0, "QueuePads_missing"
+    end
+
+    local candidates = {}
+    for _, pad in ipairs(padsFolder:GetChildren()) do
+        local number = tonumber(pad.Name)
+        if number then
+            table.insert(candidates, { Pad = pad, Number = number })
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        return a.Number < b.Number
+    end)
+
+    local occupiedCount = 0
+    local unknownCount = 0
+    local diagnostics = {}
+
+    -- Inspect EVERY numbered pad on each scan. If one is occupied, continue
+    -- immediately to the next instead of assuming pad 1 is always usable.
+    for _, candidate in ipairs(candidates) do
+        local pad = candidate.Pad
+        local available, reason = getPadAvailability(pad)
+
+        if available then
+            return pad, candidate.Number, occupiedCount, unknownCount,
+                "pad_" .. candidate.Number .. "_" .. reason
+        end
+
+        if reason:find("availability_not_replicated", 1, true) then
+            unknownCount = unknownCount + 1
+        else
+            occupiedCount = occupiedCount + 1
+        end
+        table.insert(diagnostics, tostring(candidate.Number) .. ":" .. reason)
+    end
+
+    return nil, nil, occupiedCount, unknownCount, table.concat(diagnostics, ",")
+end
+
+local function waitForEmptyPad(timeout)
+    local startedAt = tick()
+    local timeoutSeconds = timeout or Config.LobbyReadyTimeout
+    local lastReport = 0
+
+    while State.Running and tick() - startedAt < timeoutSeconds do
+        local pad, padNumber, occupiedCount, unknownCount, detail = scanEmptyPads()
+        if pad then
+            print(string.format(
+                "[AUTO] Empty pad found | pad=%d | occupied/blocked=%d | unknown=%d | %s",
+                padNumber, occupiedCount, unknownCount, detail
+            ))
+            return pad, padNumber
+        end
+
+        if tick() - lastReport >= 10 then
+            print(string.format(
+                "[AUTO] Waiting for an empty pad | scanned=%s | occupied/blocked=%d | unknown=%d | %s",
+                tostring(#(workspace:FindFirstChild("QueuePads") and workspace.QueuePads:GetChildren() or {})),
+                occupiedCount, unknownCount, detail ~= "" and detail or "no numbered pads"
+            ))
+            lastReport = tick()
+        end
+
+        task.wait(1)
+    end
+
+    if not State.Running then
+        return nil, nil, "stopped"
+    end
+    return nil, nil, "no_empty_pad_timeout_after_" .. tostring(timeoutSeconds) .. "s"
+end
+
+local function releaseQueuePad(padNumber)
+    local remotes = getRemotesFolder()
+    local leaveQueue = remotes and remotes:FindFirstChild("leaveQueue")
+
+    if leaveQueue and leaveQueue:IsA("RemoteEvent") then
+        pcall(function()
+            leaveQueue:FireServer(padNumber)
+        end)
+        print("[AUTO] Requested queue-pad release | pad=" .. tostring(padNumber))
+        return true
+    end
+
+    return false
+end
+
+local function createRunFromPad()
+    if not waitForLobbyReady(Config.LobbyReadyTimeout) then
+        return false, "lobby_not_ready"
+    end
+
+    local mapEntry = getMapEntry(Config.Map)
+    if not mapEntry then
+        return false, "unknown_map: " .. tostring(Config.Map)
+    end
+
+    if mapEntry.Price ~= nil and not LP:FindFirstChild("MapFolder") then
+        local ownershipWaitStarted = tick()
+        while State.Running and not LP:FindFirstChild("MapFolder")
+            and tick() - ownershipWaitStarted < 10 do
+            task.wait(0.25)
+        end
+    end
+
+    if not isMapOwned(mapEntry) then
+        return false, "map_not_owned: " .. tostring(mapEntry.mapName)
+    end
+
+    local difficulty = Config.Difficulty
+    local validDifficulties = {
+        Easy = true,
+        Medium = true,
+        Hard = true,
+        Impossible = true,
+        Elite = true,
+    }
+
+    if not validDifficulties[difficulty] then
+        return false, "invalid_difficulty: " .. tostring(difficulty)
+    end
+
+    if difficulty == "Elite" and workspace:GetAttribute("ProServer") ~= true then
+        return false, "Elite difficulty is only available in Pro servers"
+    end
+
+    -- Keep rescanning ALL pads until one has a confirmed empty state.
+    -- Pads can become occupied between heists while this automation waits.
+    local pad, padNumber, padWaitError = waitForEmptyPad(Config.LobbyReadyTimeout)
+    if not pad then
+        return false, padWaitError or "no_empty_queue_pad"
+    end
+
+    local remotes = getRemotesFolder()
+    local message = remotes and remotes:FindFirstChild("message")
+    local hostMessage = remotes and remotes:FindFirstChild("HostMessage")
+
+    if not message or not message:IsA("RemoteEvent") then
+        return false, "queue message RemoteEvent missing"
+    end
+    if not hostMessage or not hostMessage:IsA("RemoteEvent") then
+        return false, "HostMessage RemoteEvent missing"
+    end
+
+    -- Correct live hierarchy: QueuePads[n].Refs.Enter.TouchInterest.
+    -- Enter is the physical BasePart; TouchInterest is its touch-transmitter
+    -- child, not a CFrame-bearing part to teleport onto.
+    local refs = getPadRefs(pad)
+    local enterPart = refs and refs:FindFirstChild("Enter")
+    local touchInterest = enterPart and enterPart:FindFirstChild("TouchInterest")
+
+    if not refs then
+        return false, "QueuePads[" .. tostring(padNumber) .. "].Refs missing"
+    end
+    if not enterPart then
+        return false, "QueuePads[" .. tostring(padNumber) .. "].Refs.Enter missing"
+    end
+    if not enterPart:IsA("BasePart") then
+        return false, "QueuePads[" .. tostring(padNumber) .. "].Refs.Enter is " .. enterPart.ClassName .. ", expected BasePart"
+    end
+    if not touchInterest then
+        return false, "QueuePads[" .. tostring(padNumber) .. "].Refs.Enter.TouchInterest missing"
+    end
+    if enterPart.CanTouch == false then
+        return false, "QueuePads[" .. tostring(padNumber) .. "].Refs.Enter CanTouch=false"
+    end
+
+    -- A pad may be taken after the scan. Recheck its direct attributes/UI
+    -- immediately before moving; if occupied, return to the all-pad scanner.
+    local stillFree, availabilityReason = getPadAvailability(pad)
+    if not stillFree then
+        return false, "pad_" .. tostring(padNumber) .. "_became_unavailable:" .. tostring(availabilityReason)
+    end
+
+    local hostConfirmed = false
+    local joinedPad = false
+    local queueRejected = false
+    local messageConnection = message.OnClientEvent:Connect(function(toggle, receivedPad, isHost)
+        if tonumber(receivedPad) ~= padNumber then return end
+
+        if toggle == true then
+            joinedPad = true
+            if isHost == true then
+                hostConfirmed = true
+            end
+        elseif toggle == false then
+            queueRejected = true
+        end
+    end)
+
+    local char = getChar()
+    if not char then
+        messageConnection:Disconnect()
+        return false, "character_missing"
+    end
+
+    print(string.format("[AUTO] Entering pad %d | pad=%s | trigger=%s | TouchInterest=%s | map=%s | difficulty=%s | maxQueue=%d",
+        padNumber, pad:GetFullName(), enterPart:GetFullName(), touchInterest:GetFullName(),
+        mapEntry.mapName, difficulty, Config.MaxQueue))
+
+    -- Position the HumanoidRootPart so the character's lower body overlaps
+    -- the top surface of the touch trigger. The TouchInterest itself has no CFrame.
+    local touchOffset = (enterPart.Size.Y * 0.5) + 2.5
+    local enterTargetCFrame = enterPart.CFrame * CFrame.new(0, touchOffset, 0)
+    local moved, moveError = pcall(function()
+        char.HumanoidRootPart.CFrame = enterTargetCFrame
+    end)
+
+    if not moved then
+        messageConnection:Disconnect()
+        return false, "pad_teleport_error: " .. tostring(moveError)
+    end
+
+    local confirmStarted = tick()
+    while State.Running and not hostConfirmed and not queueRejected
+        and tick() - confirmStarted < 15 do
+        task.wait(0.1)
+    end
+
+    messageConnection:Disconnect()
+
+    if not State.Running then
+        if joinedPad then
+            releaseQueuePad(padNumber)
+        end
+        return false, "stopped"
+    end
+    if not hostConfirmed then
+        if joinedPad then
+            releaseQueuePad(padNumber)
+        end
+        return false, queueRejected and "queue_join_rejected" or "host_confirmation_timeout (check QueuePads[n].Refs.Enter touch/character overlap)"
+    end
+
+    if not State.Running then
+        releaseQueuePad(padNumber)
+        return false, "stopped_before_host_configuration"
+    end
+
+    -- Mirrors QueueUIClient's StartButton callback:
+    -- HostMessage(padNumber, selectedMapEntry, maxQueue, difficulty, privacyOrNil)
+    local maxQueue = math.clamp(math.floor(tonumber(Config.MaxQueue) or 1), 1, 4)
+    local sent, sendError = pcall(function()
+        hostMessage:FireServer(padNumber, mapEntry, maxQueue, difficulty, nil)
+    end)
+
+    if not sent then
+        releaseQueuePad(padNumber)
+        return false, "HostMessage error: " .. tostring(sendError)
+    end
+
+    print(string.format("[AUTO] HostMessage sent | pad=%d | waiting for countdown/teleport", padNumber))
+    local startWait = tick()
+    local countdownObserved = false
+    -- PadsData writes SelectedMap/Countdown directly to QueuePads[n].
+    local padInstanceForState = pad
+
+    while State.Running and tick() - startWait < Config.LobbyStartTimeout do
+        local currentMap = getMap()
+        local queuePadsPresent = workspace:FindFirstChild("QueuePads") ~= nil
+
+        -- Do not accept a pre-existing lobby Map as a started robbery.
+        if not queuePadsPresent and isActiveHeistMap(currentMap) then
+            return true, "heist_started"
+        end
+
+        if not queuePadsPresent then
+            local transitionStart = tick()
+            while State.Running and tick() - transitionStart < 45 do
+                local newMap = getMap()
+                if isActiveHeistMap(newMap) then
+                    return true, "map_replicated"
+                end
+                if workspace:FindFirstChild("QueuePads") then
+                    return false, "returned_to_lobby_before_heist_map"
+                end
+                task.wait(0.25)
+            end
+            return false, "queue_pads_removed_but_active_heist_map_not_replicated"
+        end
+
+        if pad.Parent then
+            -- PadsData writes SelectedMap/Occupied/HasHost directly to QueuePads[n].
+            local selectedMap = padInstanceForState and padInstanceForState:GetAttribute("SelectedMap")
+            local countdown = padInstanceForState and padInstanceForState:GetAttribute("Countdown")
+
+            if selectedMap == (mapEntry.displayName or mapEntry.mapName) then
+                countdownObserved = true
+            end
+            if countdown ~= nil then
+                countdownObserved = true
+            end
+
+            -- HasHost can be cleared during server-side queue/teleport setup.
+            -- Treat countdown + QueuePads removal + active Map markers as authoritative.
+        else
+            return false, "pad_removed_before_transition"
+        end
+
+        task.wait(0.25)
+    end
+
+    if State.Running then
+        releaseQueuePad(padNumber)
+        return false, "queue_start_timeout"
+    end
+
+    releaseQueuePad(padNumber)
+    return false, "stopped"
+end
+
+local function handleLobby()
+    if State.LobbyInFlight then
+        return false, "lobby_action_in_flight"
+    end
+
+    State.LobbyInFlight = true
+    local resultOK, resultReason = false, "not_attempted"
+
+    local function finish(ok, reason)
+        State.LobbyInFlight = false
+        if ok then
+            State.LobbyAttempt = 0
+            State.HeistMap = nil
+            State.ResultsActionDone = false
+        else
+            State.LobbyAttempt = State.LobbyAttempt + 1
+        end
+        return ok, reason
+    end
+
+    if not waitForLobbyReady(Config.LobbyReadyTimeout) then
+        return finish(false, "lobby_not_ready")
+    end
+
+    local method = Config.LobbyStartMethod or "Create Run"
+    if method == "Quick Match" then
+        resultOK, resultReason = invokeQuickMatch("lobby", nil)
+        if resultOK then
+            print("[AUTO] Quick Match lobby transition confirmed")
+            return finish(true, resultReason)
+        end
+
+        print("[AUTO] Lobby Quick Match failed | " .. tostring(resultReason))
+        if Config.LobbyStartFallback == "Other Method" then
+            print("[AUTO] Trying Create Run as fallback")
+            resultOK, resultReason = createRunFromPad()
+        end
+    else
+        resultOK, resultReason = createRunFromPad()
+        if not resultOK then
+            print("[AUTO] Create Run failed | " .. tostring(resultReason))
+            if Config.LobbyStartFallback == "Other Method" then
+                print("[AUTO] Trying Quick Match as fallback")
+                resultOK, resultReason = invokeQuickMatch("lobby_fallback", nil)
+            end
+        end
+    end
+
+    if resultOK then
+        print("[AUTO] Lobby start confirmed | " .. tostring(resultReason))
+    else
+        print("[AUTO] Lobby start not completed | " .. tostring(resultReason))
+    end
+
+    return finish(resultOK, resultReason)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- MAIN LOOP
+-- ═══════════════════════════════════════════════════════════════
+
+local AutoStealControl = nil
+
+local function requestAutomationStop(reason)
+    print("[AUTO] Automation stopping | " .. tostring(reason))
+    State.Running = false
+
+    task.defer(function()
+        if AutoStealControl and AutoStealControl.Value then
+            pcall(function()
+                AutoStealControl:SetValue(false)
+            end)
+        end
+    end)
 end
 
 local function mainLoop()
-    print("[AUTO V0.8.0] Started | AutoContinue=" .. tostring(State.AutoContinue))
-    if not waitForHeistStart(60) then
-        print("[AUTO] No heist started — stopping")
-        State.Running = false
-        return
-    end
+    print("[AUTO] Main loop started")
+    local lastPhase = nil
+    local lastUnknownLog = 0
+    local lastLobbyLog = 0
+
     while State.Running do
-        if State.RoundsCompleted >= State.MaxRounds then
-            print("[AUTO] Reached MaxRounds=" .. State.MaxRounds .. " — stopping")
+        if State.Rounds >= Config.MaxRounds then
+            requestAutomationStop("MaxRounds reached")
             break
         end
-        runOneRound()
-        if not State.Running then break end
-        if not State.AutoContinue then
-            print("[AUTO] AutoContinue=false — stopping after round " .. State.RoundsCompleted)
-            break
+
+        local phase = detectPhase()
+        State.Phase = phase
+
+        if phase ~= lastPhase then
+            local phaseMap = getMap()
+            local phasePads = workspace:FindFirstChild("QueuePads")
+            local phaseStealable = phaseMap and phaseMap:FindFirstChild("StealableItems") ~= nil
+            local phaseTruck = phaseMap and phaseMap:FindFirstChild("CollectTruck")
+            local phaseTouch = phaseTruck and phaseTruck:FindFirstChild("TouchPart") ~= nil
+            local phaseSUS = phaseMap and phaseMap:FindFirstChild("SuspiciousAmount") ~= nil
+            print(string.format(
+                "[AUTO] Phase: %s | QueuePads=%s | Map=%s | Finished=%s | HeistMarkers=%s/%s/%s",
+                phase,
+                tostring(phasePads ~= nil),
+                tostring(phaseMap ~= nil),
+                tostring(phaseMap and phaseMap:GetAttribute("Finished")),
+                tostring(phaseStealable),
+                tostring(phaseTouch),
+                tostring(phaseSUS)
+            ))
+            lastPhase = phase
+        end
+
+        if phase == "heist" then
+            local map = getMap()
+
+            if map and map ~= State.HeistMap then
+                local readyCallOK, ready = pcall(waitForHeistReady, 180)
+                if readyCallOK and ready then
+                    local readyMap = getMap()
+                    if readyMap and readyMap:GetAttribute("Finished") ~= true then
+                        State.HeistMap = readyMap
+                        State.ResultsActionDone = false
+                        State.ResultsFallbackAt = 0
+
+                        local runOK, runError = xpcall(runHeistSequence, debug.traceback)
+                        if not runOK then
+                            warn("[AUTO] Heist sequence error; will retry same map: " .. tostring(runError))
+                            State.HeistMap = nil
+                            State.ResultsActionDone = false
+                            task.wait(5)
+                        end
+                    end
+                else
+                    if not readyCallOK then
+                        warn("[AUTO] Heist-ready check error: " .. tostring(ready))
+                    end
+                    -- Intro/loading can exceed the original 120s assumption.
+                    -- Keep waiting instead of terminating an overnight session.
+                    task.wait(3)
+                end
+            else
+                task.wait(1)
+            end
+
+        elseif phase == "match_results" then
+            if not Config.AutoContinue then
+                requestAutomationStop("AutoContinue disabled")
+                break
+            end
+
+            if State.Rounds >= Config.MaxRounds then
+                requestAutomationStop("MaxRounds reached")
+                break
+            end
+
+            if not State.ResultsActionDone then
+                local callOK, ok, reason = pcall(handleMatchResults)
+                if not callOK then
+                    warn("[AUTO] Results handler exception: " .. tostring(ok))
+                    if State.ResultsActionDone then
+                        State.ResultsFallbackAt = tick()
+                    end
+                    task.wait(5)
+                elseif not ok then
+                    if reason == "results_not_ready" then
+                        task.wait(3)
+                    else
+                        print("[AUTO] Results handler waiting/recovery | " .. tostring(reason))
+                        task.wait(5)
+                    end
+                end
+            else
+                -- Never resend Replay/QuickMatch for the same results screen.
+                -- If a lobby fallback failed, retry only the lobby return after
+                -- a long cooldown, not the original results action.
+                if Config.ActionFallback == "Lobby"
+                    and State.ResultsFallbackAt > 0
+                    and tick() - State.ResultsFallbackAt >= 30 then
+                    State.ResultsFallbackAt = tick()
+                    local lobbyOK, lobbyReason = returnToLobby()
+                    if lobbyOK then
+                        State.HeistMap = nil
+                        State.ResultsFallbackAt = 0
+                    else
+                        print("[AUTO] Lobby recovery retry failed | " .. tostring(lobbyReason))
+                    end
+                end
+                task.wait(2)
+            end
+
+        elseif phase == "lobby" then
+            local callOK, ok, reason = pcall(handleLobby)
+            if not callOK then
+                local callError = ok
+                State.LobbyInFlight = false
+                State.LobbyAttempt = State.LobbyAttempt + 1
+                ok = false
+                reason = "lobby_handler_exception: " .. tostring(callError)
+            end
+
+            if not ok then
+                if tick() - lastLobbyLog >= 20 then
+                    print("[AUTO] Lobby retry #" .. tostring(State.LobbyAttempt)
+                        .. " | " .. tostring(reason))
+                    lastLobbyLog = tick()
+                end
+
+                -- Bounded retry backoff: 10s, 20s, 30s, then 60s.
+                local attempt = math.max(1, State.LobbyAttempt)
+                local delaySeconds = math.min(Config.LobbyRetryWait * attempt, 60)
+                local waitUntil = tick() + delaySeconds
+                while State.Running and tick() < waitUntil do
+                    task.wait(0.25)
+                end
+            else
+                task.wait(1)
+            end
+
+        elseif phase == "transition" then
+            task.wait(1)
+
+        else
+            if tick() - lastUnknownLog >= 30 then
+                print("[AUTO] Waiting for recognizable game state | phase=unknown")
+                lastUnknownLog = tick()
+            end
+            task.wait(2)
         end
     end
-    State.Running = false
-    print(string.format("[AUTO V0.8.0] Stopped | rounds=%d stolen=%d deposits=%d failures=%d",
-        State.RoundsCompleted, State.Stolen, State.Deposits, State.Failures))
+
+    print("[AUTO] Main loop ended")
 end
 
-function StartAutoSteal() if State.Running then return end; State.Running = true; task.spawn(mainLoop) end
-function StopAutoSteal()  State.Running = false end
+-- ═══════════════════════════════════════════════════════════════
+-- FLUENT WINDOW
+-- ═══════════════════════════════════════════════════════════════
 
-StartAutoSteal()
+local Window = Fluent:CreateWindow({
+    Title       = "Rob it",
+    SubTitle    = "Auto Steal v1.1.4",
+    TabWidth    = 160,
+    Size        = UDim2.fromOffset(520, 240),
+    Acrylic     = false,
+    Theme       = "Amethyst",
+    MinimizeKey = Enum.KeyCode.RightAlt,
+    UserProfile = { Enabled = false },
+    Search      = { Enabled = true, Position = "Content" },
+})
+
+local Tabs = {
+    Main     = Window:AddTab({ Title = "Main",     Icon = "play" }),
+    Steal    = Window:AddTab({ Title = "Steal",    Icon = "gem" }),
+    Clear    = Window:AddTab({ Title = "Clear",    Icon = "trash-2" }),
+    Escape   = Window:AddTab({ Title = "Escape",   Icon = "log-out" }),
+    Lobby    = Window:AddTab({ Title = "Lobby",    Icon = "users" }),
+    Advanced = Window:AddTab({ Title = "Advanced", Icon = "sliders-horizontal" }),
+    Settings = Window:AddTab({ Title = "Settings", Icon = "settings" }),
+}
+
+local Options = Fluent.Options
+
+-- ── Status display references ──────────────────────────────
+local StatusParagraph = nil
+
+-- ═══════════════════════════════════════════════════════════════
+-- AUTOMATION CONTROL
+-- ═══════════════════════════════════════════════════════════════
+
+local MainThread = nil
+
+local function startAutomation()
+    if State.Running then return end
+    State.Running = true
+
+    MainThread = task.spawn(function()
+        local ok, err = xpcall(mainLoop, debug.traceback)
+        if not ok then
+            warn("[AUTO] Main loop crashed: " .. tostring(err))
+            State.Running = false
+        end
+
+        if not State.Running and AutoStealControl and AutoStealControl.Value then
+            pcall(function()
+                AutoStealControl:SetValue(false)
+            end)
+        end
+    end)
+
+    print("[UI] Auto-steal STARTED")
+end
+
+local function stopAutomation()
+    State.Running = false
+    print("[UI] Auto-steal STOPPED")
+end
+
+GlobalEnv.__RobItAutoStealController = {
+    Stop = stopAutomation,
+}
+
+-- ═══════════════════════════════════════════════════════════════
+-- MAIN TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Main:AddToggle("AutoSteal", {
+    Title = "Auto Steal (master)",
+    Description = "Start/stop the full auto-steal loop. Enable + save config to auto-start on reload.",
+    Default = Config.AutoSteal,
+    Callback = function(v)
+        Config.AutoSteal = v
+        if v then startAutomation() else stopAutomation() end
+    end,
+})
+AutoStealControl = Options.AutoSteal
+
+Tabs.Main:AddToggle("AutoContinue", {
+    Title = "Auto Continue",
+    Description = "After each heist, use the After Heist Action setting. Turn off to stop after one round.",
+    Default = Config.AutoContinue,
+    Callback = function(v) Config.AutoContinue = v end,
+})
+
+Tabs.Main:AddSlider("MaxRounds", {
+    Title = "Max Rounds",
+    Description = "Stop after this many completed heists (999 = unlimited)",
+    Default = Config.MaxRounds,
+    Min = 1, Max = 999, Rounding = 0,
+    Callback = function(v) Config.MaxRounds = v end,
+})
+
+Tabs.Main:AddButton({
+    Title = "Reset Session Heist Counter",
+    Description = "Reset the persistent completed-heist counter to zero",
+    Callback = function()
+        State.Rounds = 0
+        SessionData.Rounds = 0
+        GlobalEnv[SessionKey] = SessionData
+        Fluent:Notify({
+            Title = "Session Counter",
+            Content = "Completed heist counter reset to zero.",
+            Duration = 3,
+        })
+    end,
+})
+
+StatusParagraph = Tabs.Main:AddParagraph({
+    Title = "Runtime Status",
+    Content = "Idle — toggle Auto Steal to start",
+})
+
+-- Live status updater
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if StatusParagraph then
+            local phase = State.Phase
+            local running = State.Running and "RUNNING" or "STOPPED"
+            local rounds = State.Rounds
+            local stolen = State.Stolen
+            local deposits = State.Deposits
+            local fails = State.Failures
+            local robbery = State.CurrentRobbery
+            local sus = State.CurrentSUS
+
+            local lines = {
+                string.format("State: <b>%s</b> | Phase: <b>%s</b>", running, phase),
+                string.format("Rounds: %d/%d | Robbery: %d%%", rounds, Config.MaxRounds, robbery),
+                string.format("Stolen: %d | Deposits: %d | Failures: %d", stolen, deposits, fails),
+                string.format("SUS: %.1f | Map: %s | %s", sus, Config.Map, Config.Difficulty),
+                string.format("Lobby: %s | After heist: %s", Config.LobbyStartMethod, Config.AfterHeistAction),
+            }
+            pcall(function() StatusParagraph:SetDesc(table.concat(lines, "\n")) end)
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+-- STEAL TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Steal:AddDropdown("SortBy", {
+    Title = "Stealing Order",
+    Description = "Which items to steal first",
+    Values = {"score", "worth_high", "worth_low"},
+    Default = Config.SortBy,
+    Multi = false,
+    Callback = function(v) Config.SortBy = v end,
+})
+
+Tabs.Steal:AddSlider("MinWorth", {
+    Title = "Min Worth",
+    Description = "Skip items below this worth. >0 prevents 100% completion",
+    Default = Config.MinWorth,
+    Min = 0, Max = 10000, Rounding = 0,
+    Callback = function(v) Config.MinWorth = v end,
+})
+
+Tabs.Steal:AddSlider("MaxFailsPerItem", {
+    Title = "Max Fails per Item",
+    Description = "Skip item after this many failures",
+    Default = Config.MaxFailsPerItem,
+    Min = 1, Max = 10, Rounding = 0,
+    Callback = function(v) Config.MaxFailsPerItem = v end,
+})
+
+Tabs.Steal:AddToggle("PrioritizeGems", {
+    Title = "Prioritize Gems",
+    Description = "Collect gems (diamond pickup) before regular items",
+    Default = Config.PrioritizeGems,
+    Callback = function(v) Config.PrioritizeGems = v end,
+})
+
+Tabs.Steal:AddToggle("FastAbortRetry", {
+    Title = "Fast Abort Retry",
+    Description = "Retry immediately on server abort (no full re-setup)",
+    Default = Config.FastAbortRetry,
+    Callback = function(v) Config.FastAbortRetry = v end,
+})
+
+Tabs.Steal:AddSlider("HoldMargin", {
+    Title = "Hold Margin (s)",
+    Description = "Extra hold time beyond HoldDuration. Raise if aborts frequent",
+    Default = Config.HoldMargin,
+    Min = 0, Max = 0.5, Rounding = 2,
+    Callback = function(v) Config.HoldMargin = v end,
+})
+
+-- ═══════════════════════════════════════════════════════════════
+-- CLEAR TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Clear:AddParagraph({
+    Title = "Environmental Clearing",
+    Content = "Fired at start of each heist. Turn off if SUS rises (unlikely).",
+})
+
+Tabs.Clear:AddToggle("KillGuards", {
+    Title = "Kill Guards",
+    Description = "Prevents guard notice — clears NPCS parts",
+    Default = Config.KillGuards,
+    Callback = function(v) Config.KillGuards = v end,
+})
+
+Tabs.Clear:AddToggle("BreakDoors", {
+    Title = "Break Doors",
+    Description = "All doors in Map.Doors",
+    Default = Config.BreakDoors,
+    Callback = function(v) Config.BreakDoors = v end,
+})
+
+Tabs.Clear:AddToggle("BreakCameras", {
+    Title = "Break Cameras",
+    Description = "All cameras in Map.Cameras",
+    Default = Config.BreakCameras,
+    Callback = function(v) Config.BreakCameras = v end,
+})
+
+Tabs.Clear:AddToggle("BreakGlass", {
+    Title = "Break Glass",
+    Description = "All vitrines — unlocks glass-covered items",
+    Default = Config.BreakGlass,
+    Callback = function(v) Config.BreakGlass = v end,
+})
+
+-- ═══════════════════════════════════════════════════════════════
+-- ESCAPE TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Escape:AddSlider("MaxBagScale", {
+    Title = "Max Bag Scale",
+    Description = "Deposit when bag reaches this fill (cap is ~9.95)",
+    Default = Config.MaxBagScale,
+    Min = 5, Max = 9.9, Rounding = 1,
+    Callback = function(v) Config.MaxBagScale = v end,
+})
+
+Tabs.Escape:AddSlider("MaxSUS", {
+    Title = "Max SUS Threshold",
+    Description = "Pause stealing while SUS is above this",
+    Default = Config.MaxSUS,
+    Min = 10, Max = 90, Rounding = 0,
+    Callback = function(v) Config.MaxSUS = v end,
+})
+
+Tabs.Escape:AddSlider("NoticeCooldown", {
+    Title = "Notice Cooldown (s)",
+    Description = "Wait time after being noticed",
+    Default = Config.NoticeCooldown,
+    Min = 0.5, Max = 5, Rounding = 1,
+    Callback = function(v) Config.NoticeCooldown = v end,
+})
+
+Tabs.Escape:AddToggle("AutoSkipIntro", {
+    Title = "Auto-Skip Intro",
+    Description = "Fire SkipEvent when intro cutscene is active (saves ~15s)",
+    Default = Config.AutoSkipIntro,
+    Callback = function(v) Config.AutoSkipIntro = v end,
+})
+
+-- ═══════════════════════════════════════════════════════════════
+-- LOBBY TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Lobby:AddParagraph({
+    Title = "Overnight Lifecycle",
+    Content = "Choose how to start from lobby and what to do after the results screen is fully displayed.",
+})
+
+Tabs.Lobby:AddDropdown("LobbyStartMethod", {
+    Title = "Lobby Start Method",
+    Description = "Scans every QueuePads[n] until it finds an empty pad, then uses QueuePads[n].Refs.Enter.TouchInterest.",
+    Values = {"Create Run", "Quick Match"},
+    Default = Config.LobbyStartMethod,
+    Multi = false,
+    Callback = function(v) Config.LobbyStartMethod = v end,
+})
+
+Tabs.Lobby:AddDropdown("LobbyStartFallback", {
+    Title = "Lobby Start Fallback",
+    Description = "When the selected lobby start method is rejected or unavailable",
+    Values = {"Retry", "Other Method"},
+    Default = Config.LobbyStartFallback,
+    Multi = false,
+    Callback = function(v) Config.LobbyStartFallback = v end,
+})
+
+Tabs.Lobby:AddDropdown("AfterHeistAction", {
+    Title = "After Heist Action",
+    Description = "Action to send after FinishedStats.EndCardsShown becomes true",
+    Values = {"Replay", "Quick Match", "Lobby"},
+    Default = Config.AfterHeistAction,
+    Multi = false,
+    Callback = function(v) Config.AfterHeistAction = v end,
+})
+
+Tabs.Lobby:AddDropdown("ActionFallback", {
+    Title = "After-Heist Fallback",
+    Description = "If Replay/Quick Match/Lobby does not transition successfully",
+    Values = {"Lobby", "Stop"},
+    Default = Config.ActionFallback,
+    Multi = false,
+    Callback = function(v) Config.ActionFallback = v end,
+})
+
+Tabs.Lobby:AddParagraph({
+    Title = "Create Run Settings",
+    Content = "Premium maps must already be unlocked in MapFolder. This script never purchases maps.",
+})
+
+Tabs.Lobby:AddDropdown("Map", {
+    Title = "Map",
+    Description = "Which heist to create",
+    Values = {"House", "Jewelry Store", "Mansion", "Bank", "Yacht", "Museum", "Hotel", "Mall", "Casino"},
+    Default = Config.Map,
+    Multi = false,
+    Callback = function(v) Config.Map = v end,
+})
+
+Tabs.Lobby:AddDropdown("Difficulty", {
+    Title = "Difficulty",
+    Description = "Easy=Simple AI, higher tiers = more gold + items",
+    Values = {"Easy", "Medium", "Hard", "Impossible", "Elite"},
+    Default = Config.Difficulty,
+    Multi = false,
+    Callback = function(v) Config.Difficulty = v end,
+})
+
+Tabs.Lobby:AddSlider("MaxQueue", {
+    Title = "Max Queue (Players)",
+    Description = "1 = solo (5s countdown), 4 = multiplayer (15s countdown)",
+    Default = Config.MaxQueue,
+    Min = 1, Max = 4, Rounding = 0,
+    Callback = function(v) Config.MaxQueue = v end,
+})
+
+-- ═══════════════════════════════════════════════════════════════
+-- ADVANCED TAB
+-- ═══════════════════════════════════════════════════════════════
+
+Tabs.Advanced:AddParagraph({
+    Title = "Timing Tuning",
+    Content = "Only touch if you know what you're doing. Defaults are tuned for stability.",
+})
+
+Tabs.Advanced:AddSlider("LobbyRetryWait", {
+    Title = "Lobby Retry Wait (s)",
+    Description = "Base delay between lobby start attempts; backoff increases to 60 seconds",
+    Default = Config.LobbyRetryWait,
+    Min = 3, Max = 30, Rounding = 0,
+    Callback = function(v) Config.LobbyRetryWait = v end,
+})
+
+Tabs.Advanced:AddSlider("ResultsReadyTimeout", {
+    Title = "Results UI Timeout (s)",
+    Description = "How long to wait for EndCardsShown and the Replay button",
+    Default = Config.ResultsReadyTimeout,
+    Min = 30, Max = 300, Rounding = 0,
+    Callback = function(v) Config.ResultsReadyTimeout = v end,
+})
+
+Tabs.Advanced:AddSlider("ActionTimeout", {
+    Title = "Transition Timeout (s)",
+    Description = "How long to wait after Replay, Quick Match or Lobby actions",
+    Default = Config.ActionTimeout,
+    Min = 30, Max = 180, Rounding = 0,
+    Callback = function(v) Config.ActionTimeout = v end,
+})
+
+Tabs.Advanced:AddSlider("QuickMatchInvokeWait", {
+    Title = "Quick Match Response Wait (s)",
+    Description = "Maximum time for the QuickMatch RemoteFunction response before transition observation",
+    Default = Config.QuickMatchInvokeWait,
+    Min = 10, Max = 60, Rounding = 0,
+    Callback = function(v) Config.QuickMatchInvokeWait = v end,
+})
+
+Tabs.Advanced:AddSlider("QuickMatchTransitionTimeout", {
+    Title = "Quick Match Transition Wait (s)",
+    Description = "Results client expects teleport within about 15 seconds after accepting",
+    Default = Config.QuickMatchTransitionTimeout,
+    Min = 15, Max = 60, Rounding = 0,
+    Callback = function(v) Config.QuickMatchTransitionTimeout = v end,
+})
+
+Tabs.Advanced:AddSlider("LobbyReadyTimeout", {
+    Title = "Lobby Ready Timeout (s)",
+    Description = "Maximum wait for character and QueuePads in a lobby",
+    Default = Config.LobbyReadyTimeout,
+    Min = 30, Max = 300, Rounding = 0,
+    Callback = function(v) Config.LobbyReadyTimeout = v end,
+})
+
+Tabs.Advanced:AddSlider("LobbyStartTimeout", {
+    Title = "Queue Start Timeout (s)",
+    Description = "Maximum wait for queue countdown and heist teleport after HostMessage",
+    Default = Config.LobbyStartTimeout,
+    Min = 30, Max = 240, Rounding = 0,
+    Callback = function(v) Config.LobbyStartTimeout = v end,
+})
+
+Tabs.Advanced:AddSlider("LoopWait", {
+    Title = "Loop Wait (s)",
+    Description = "Delay between steal attempts after failure",
+    Default = Config.LoopWait,
+    Min = 0.05, Max = 1, Rounding = 2,
+    Callback = function(v) Config.LoopWait = v end,
+})
+
+Tabs.Advanced:AddSlider("SettleAfterTp", {
+    Title = "Settle After Teleport (s)",
+    Description = "Wait after teleport for physics propagation",
+    Default = Config.SettleAfterTp,
+    Min = 0.05, Max = 0.5, Rounding = 2,
+    Callback = function(v) Config.SettleAfterTp = v end,
+})
+
+Tabs.Advanced:AddSlider("CameraAlignWait", {
+    Title = "Camera Align Wait (s)",
+    Description = "Wait after camera alignment before E press",
+    Default = Config.CameraAlignWait,
+    Min = 0.05, Max = 0.5, Rounding = 2,
+    Callback = function(v) Config.CameraAlignWait = v end,
+})
+
+Tabs.Advanced:AddSlider("DisableWait", {
+    Title = "Disable-Others Wait (s)",
+    Description = "Wait after muting other prompts before E press",
+    Default = Config.DisableWait,
+    Min = 0.05, Max = 0.5, Rounding = 2,
+    Callback = function(v) Config.DisableWait = v end,
+})
+
+Tabs.Advanced:AddSlider("StartWait", {
+    Title = "Start Wait (s)",
+    Description = "Max wait for AnimateStealing(true) after E press",
+    Default = Config.StartWait,
+    Min = 1, Max = 5, Rounding = 1,
+    Callback = function(v) Config.StartWait = v end,
+})
+
+Tabs.Advanced:AddSlider("EndExtra", {
+    Title = "End Extra (s)",
+    Description = "Extra wait beyond duration for grant event",
+    Default = Config.EndExtra,
+    Min = 1, Max = 6, Rounding = 1,
+    Callback = function(v) Config.EndExtra = v end,
+})
+
+Tabs.Advanced:AddSlider("GrantFallback", {
+    Title = "Grant Fallback (s)",
+    Description = "Fallback polling window if AnimateStealing missing",
+    Default = Config.GrantFallback,
+    Min = 1, Max = 6, Rounding = 1,
+    Callback = function(v) Config.GrantFallback = v end,
+})
+
+-- ═══════════════════════════════════════════════════════════════
+-- SAVE MANAGER (config persistence)
+-- ═══════════════════════════════════════════════════════════════
+
+SaveManager:SetLibrary(Fluent)
+InterfaceManager:SetLibrary(Fluent)
+
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({})
+
+InterfaceManager:SetFolder("FluentScriptHub")
+SaveManager:SetFolder("FluentScriptHub/RobIt")
+
+InterfaceManager:BuildInterfaceSection(Tabs.Settings)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- ═══════════════════════════════════════════════════════════════
+-- FLOATING G BUTTON
+-- ═══════════════════════════════════════════════════════════════
+
+local existingFloatingGui = CoreGui:FindFirstChild("RobItFloatingToggleUI")
+if existingFloatingGui then existingFloatingGui:Destroy() end
+
+local FloatingGui = Instance.new("ScreenGui")
+FloatingGui.Name = "RobItFloatingToggleUI"
+FloatingGui.ResetOnSpawn = false
+FloatingGui.IgnoreGuiInset = true
+FloatingGui.DisplayOrder = 1000000
+FloatingGui.Parent = CoreGui
+
+local ToggleButton = Instance.new("TextButton")
+ToggleButton.Name = "Toggle"
+ToggleButton.Parent = FloatingGui
+ToggleButton.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+ToggleButton.Position = UDim2.new(0.5, -25, 0.1, 0)
+ToggleButton.Size = UDim2.fromOffset(50, 50)
+ToggleButton.Font = Enum.Font.GothamBold
+ToggleButton.Text = "G"
+ToggleButton.TextColor3 = Color3.fromRGB(0, 0, 0)
+ToggleButton.TextSize = 35
+ToggleButton.Active = true
+ToggleButton.Draggable = true
+ToggleButton.AutoButtonColor = true
+ToggleButton.ZIndex = 10
+
+local ToggleCorner = Instance.new("UICorner")
+ToggleCorner.CornerRadius = UDim.new(1, 0)
+ToggleCorner.Parent = ToggleButton
+
+local ToggleStroke = Instance.new("UIStroke")
+ToggleStroke.Color = Color3.fromRGB(0, 255, 0)
+ToggleStroke.Thickness = 1.5
+ToggleStroke.Parent = ToggleButton
+
+ToggleButton.MouseButton1Click:Connect(function()
+    if not Fluent.Unloaded then
+        pcall(function() Window:Minimize() end)
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+-- AUTOLOAD CONFIG (may trigger AutoSteal toggle → start automation)
+-- ═══════════════════════════════════════════════════════════════
+
+Window:SelectTab(1)
+
+Fluent:Notify({
+    Title = "Rob it",
+    Content = "Auto Steal v1.1.3 loaded. Queue pad hierarchy corrected; configure lifecycle options, then enable Auto Steal.",
+    Duration = 6,
+})
+
+SaveManager:LoadAutoloadConfig()
+
+-- ═══════════════════════════════════════════════════════════════
+-- CLEANUP ON UNLOAD
+-- ═══════════════════════════════════════════════════════════════
+
+task.spawn(function()
+    while not Fluent.Unloaded do task.wait(0.2) end
+    State.Running = false
+    if FloatingGui and FloatingGui.Parent then
+        FloatingGui:Destroy()
+    end
+end)
