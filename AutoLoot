@@ -42,7 +42,7 @@ local Config = {
 
     -- Escape
     MaxBagScale     = 9.5,
-    MaxSUS          = 55,
+    MaxSUS          = 90,
     NoticeCooldown  = 1.5,
     AutoSkipIntro   = true,
 
