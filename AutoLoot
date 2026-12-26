@@ -260,7 +260,7 @@ local Lib, Data, Combat, Quest, Steal, Heist, Esp, Manual, Diag, UIX =
 local Config = {
     -- Loop
     AutoSteal       = false,       -- master toggle (default off, safe)
-    AutoStealMode   = "Normal Mode", -- "Normal Mode" | "Fast Escape Mode"
+    AutoStealMode   = "Fast Escape Mode", -- "Normal Mode" | "Fast Escape Mode"
     AutoContinue    = true,        -- auto-replay after each heist
     MaxRounds       = 999,
 
@@ -3727,16 +3727,16 @@ function Heist.fastEscapeBoardVan(signal)
 
     print("[FAST] Leave HUD confirmed — directly placing character on a Truck/Boat seat")
     -- Allow the caught/leave HUD and vehicle state to replicate.
-    print("[FAST] Leave HUD detected — waiting 2 seconds before boarding")
-    task.wait(2)
-    
+    print("[FAST] Leave HUD detected — waiting 1 seconds before boarding")
+    task.wait(1)
+
     -- Revalidate after the delay.
     if not State.Running then return false, "stopped" end
     if Lib.isDead() then return false, "dead" end
     if not hudAllowsBoarding() then
         return false, "leave_hud_disappeared"
     end
-    
+
     if Lib.isVanSeated() then
         return true, "already_seated_after_wait"
     end
@@ -3785,14 +3785,35 @@ function Heist.fastEscapeBoardVan(signal)
                 if seat and seat.Parent and seat:IsA("Seat")
                     and (seat.Occupant == nil or seat.Occupant == hum)
                     and not seat.Disabled then
-                    local moved = pcall(function()
+                    -- STAGE 1: Teleport to the truck/boat itself
+                    local vehicle = seat:FindFirstAncestor("Truck")
+                        or seat:FindFirstAncestor("Boat")
+
+                    if vehicle then
+                        pcall(function()
+                            char:PivotTo(vehicle:GetPivot() + Vector3.new(0, 3, 0))
+                        end)
+
+                        print("[FAST] Teleported to vehicle — preparing to board")
+                        task.wait(0.25)
+                    end
+
+                    -- STAGE 2: Move directly onto the selected seat
+                    if not State.Running or Lib.isDead() then
+                        return false, "interrupted_before_seating"
+                    end
+
+                    pcall(function()
                         char:PivotTo(seat.CFrame + Vector3.new(0, 2, 0))
                     end)
-                    if not moved then
-                        pcall(function() root.CFrame = seat.CFrame + Vector3.new(0, 2, 0) end)
-                    end
-                    task.wait(0.12)
-                    pcall(function() seat:Sit(hum) end)
+
+                    task.wait(2) -- sitting wait
+
+
+                    -- STAGE 3: Actually sit
+                    pcall(function()
+                        seat:Sit(hum)
+                    end)
 
                     local confirmUntil = tick() + 0.9
                     while tick() < confirmUntil do
