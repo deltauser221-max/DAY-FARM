@@ -1,5 +1,19 @@
 -- ═══════════════════════════════════════════════════════════════
 -- ROB IT — HEIST SUITE (AUTO STEAL + MANUAL PLAY TOOLKIT)
+-- V2.4.1 — FAST ESCAPE HUD / VAN BOARDING FIX:
+--          reads the visible CAUGHT!, YOU CAN LEAVE, and VAN LEAVES IN HUD indicators.
+--          avoids the unrelated Diamond boost Timer selected by the generic timer scan.
+--          Crowbar fallback now continues until the game HUD confirms caught, not an
+--          arbitrary SUS threshold. Boarding bypasses the normal Finished-map abort,
+--          retries actual seat confirmation, and fires LeaveNowVote after boarding.
+--          Normal Mode remains unchanged.
+-- V2.4.0 — FAST ESCAPE MODE + CROWBAR NPC FALLBACK:
+--          adds a separate Fast Escape heist branch. Normal Mode
+--          retains the V2.3 sequence; Fast Escape skips loot and
+--          environmental clears except glass, monitors live escape
+--          signals / validated 30s van timer, and uses the standalone
+--          Crowbar NPC knockout mechanics only if glass did not reach
+--          the configured/replicated SUS cap.
 -- V2.3.0 — FALSE-POSITIVE ESCAPE FIX: round-timer reads are only
 --          trusted after LIVE-countdown validation (a stale
 --          "leaves in 30" label from the previous round no longer
@@ -246,6 +260,7 @@ local Lib, Data, Combat, Quest, Steal, Heist, Esp, Manual, Diag, UIX =
 local Config = {
     -- Loop
     AutoSteal       = false,       -- master toggle (default off, safe)
+    AutoStealMode   = "Normal Mode", -- "Normal Mode" | "Fast Escape Mode"
     AutoContinue    = true,        -- auto-replay after each heist
     MaxRounds       = 999,
 
@@ -320,6 +335,8 @@ local Config = {
     EscapeOnPolice     = true,      -- POLICE CALLED notification → escape now
     EscapeOnVanLeaving = true,      -- [V2.3] "EVERYONE'S READY / we're leaving" notification → escape now
     EscapeSUS          = 80,        -- escape (not wait) when SUS ≥ this (0 = off)
+    FastEscapeSUSCap   = 100,       -- fallback cap only when the live SUS object exposes no max attribute
+    FastEscapeGlassSettle = 2.0,   -- allow glass SUS changes to replicate before Crowbar fallback
     PoliceDepositFirst = false,     -- on police, deposit first if timer unknown or > 60s and bag ≥ half
     ManualEscapeAssist = false,     -- manual play: auto-teleport into the escape vehicle on the same triggers
     TimerRoundGraceSec = 25,        -- [V2.3] "leaves in" labels visible within N s of round start are stale leftovers
@@ -330,6 +347,17 @@ local Config = {
     CombatMaxSUS     = 85,         -- pause combat at this SUS, resume on decay
     CombatSwingWait   = 0.45,      -- seconds between bat swings (ToolUpgradeInfo: 0.35-0.5)
     CombatTimeout     = 8,         -- per-target give-up time (s)
+
+    -- ── [V2.4] Fast Escape Crowbar NPC fallback (from standalone V5)
+    FastNPCScanInterval = 2,
+    FastNPCAttackInterval = 0.55,
+    FastNPCMaxNoDamageAttempts = 3,
+    FastNPCBehindDistance = 3.5,
+    FastNPCFollowUpdateInterval = 0.08,
+    FastNPCFollowCorrectionDistance = 0.35,
+    FastNPCTargetTimeout = 20,
+    FastNPCEquipTimeout = 3,
+    FastNPCAutoIncludeNewCategories = true,
 
     -- ── [V2.1] Quests & contracts ────────────────────────────
     AutoClaimQuests     = true,    -- claim completed quests/contracts on lobby entry
@@ -804,6 +832,26 @@ end
 
 function Lib.getStealFolder()  local m = Lib.getMap(); return m and m:FindFirstChild("StealableItems") end
 function Lib.getSUS()          local m = Lib.getMap(); local s = m and m:FindFirstChild("SuspiciousAmount"); return s and s.Value or 0 end
+function Lib.getSUSCap()
+    -- Prefer a replicated cap if the experience exposes one as an attribute.
+    -- Otherwise use the explicit Fast Escape fallback setting (default 100).
+    local m = Lib.getMap()
+    local sus = m and m:FindFirstChild("SuspiciousAmount")
+    local names = {"MaxValue", "Max", "Maximum", "MaxSUS", "MaxSuspiciousAmount"}
+    for _, object in pairs({sus, m}) do
+        if object then
+            for _, name in ipairs(names) do
+                local n = tonumber(object:GetAttribute(name))
+                if n and n > 0 then return n, "replicated_attribute:" .. name end
+            end
+        end
+    end
+    return tonumber(Config.FastEscapeSUSCap) or 100, "config_fallback"
+end
+function Lib.isSUSMaxed()
+    local cap = Lib.getSUSCap()
+    return Lib.getSUS() >= cap - 0.01
+end
 function Lib.getBagScale()     return LP:GetAttribute("BagScale") or 0 end
 function Lib.getNoticeState()  return LP:GetAttribute("NoticeState_") end
 function Lib.isCaught()        return LP:GetAttribute("Caught") == true end
@@ -1655,6 +1703,27 @@ function Lib.breakAllGlass()
     return Lib.breakParts(f:GetChildren(), "glass")
 end
 
+function Lib.breakAllGlassFast()
+    -- Fast Escape only: same known BreakWindow(part) protocol as the
+    -- normal glass clearer, but deliberately does not pause at SUS > 25.
+    local m = Lib.getMap(); if not m then return 0, "map_gone" end
+    local f = m:FindFirstChild("BreakableGlass"); if not f then return 0, "no_glass_folder" end
+    local bw = Lib.getBreakWindowRemote()
+    if not bw then return 0, "no_remote" end
+    local count = 0
+    for _, part in ipairs(f:GetChildren()) do
+        if not State.Running or not Lib.getMap() then return count, "stopped_or_map_gone" end
+        if part:IsA("BasePart") then
+            local ok, err = pcall(function() bw:FireServer(part) end)
+            if ok then count = count + 1
+            else Lib.logv("[FAST] glass BreakWindow failed: " .. tostring(err)) end
+            if count % 20 == 0 then task.wait(0.01) end
+        end
+    end
+    print(string.format("[FAST] Fired BreakWindow for %d glass part(s)", count))
+    return count, "ok"
+end
+
 -- ═══════════════════════════════════════════════════════════════
 -- [V2.1] GUARD COMBAT ENGINE — knock out guards / snipers / SWAT
 -- Tool protocol (Confirmed, decompiled Toolhandler):
@@ -1672,6 +1741,21 @@ end
 -- ═══════════════════════════════════════════════════════════════
 
 Data.CombatStats = { lastPass = nil }
+
+-- Integrated state for the standalone AUTO NPC KNOCKOUT V5 mechanics.
+-- Kept separate from the V2.1 Bat engine so Normal Mode is unchanged.
+Data.FastNPC = {
+    NPCs = {},
+    Categories = {},
+    SelectedCategories = {},
+    Processed = setmetatable({}, { __mode = "k" }),
+    Skipped = setmetatable({}, { __mode = "k" }),
+    FirstScan = true,
+    LastCategorySignature = "",
+    LastStatus = "idle",
+    Active = false,
+    StopFollowing = nil,
+}
 
 function Combat.classifyNPCName(name)
     local n = string.lower(tostring(name or ""))
@@ -1902,6 +1986,400 @@ function Combat.combatManualPass(label, classFilter)
     end)
 end
 
+function Combat.fastNPCGetCharacter()
+    return LP.Character
+end
+
+function Combat.fastNPCGetCharacterHumanoid()
+    local char = Combat.fastNPCGetCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid") or nil
+end
+
+function Combat.fastNPCGetCharacterRoot()
+    local char = Combat.fastNPCGetCharacter()
+    return char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart) or nil
+end
+
+function Combat.fastNPCIsPlayerCharacter(model)
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Character == model then return true end
+    end
+    return false
+end
+
+function Combat.fastNPCGetModelRoot(model)
+    if not model then return nil end
+    return model:FindFirstChild("HumanoidRootPart")
+        or model.PrimaryPart
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("Torso")
+end
+
+function Combat.fastNPCIsValid(model)
+    if not model or not model:IsA("Model") or not model:IsDescendantOf(workspace) then return false end
+    if Combat.fastNPCIsPlayerCharacter(model) then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return Combat.fastNPCGetModelRoot(model) ~= nil
+end
+
+function Combat.fastNPCGetCategory(model)
+    if model and model.Name ~= "" then return model.Name end
+    local parentName = model and model.Parent and model.Parent.Name or "Unknown"
+    return "[Unnamed] - " .. parentName
+end
+
+function Combat.fastNPCDiscover()
+    local found, seen = {}, {}
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if object:IsA("Humanoid") then
+            local model = object.Parent
+            if model and model:IsA("Model") and not seen[model] and Combat.fastNPCIsValid(model) then
+                seen[model] = true
+                table.insert(found, {
+                    Model = model,
+                    Humanoid = object,
+                    Root = Combat.fastNPCGetModelRoot(model),
+                    Category = Combat.fastNPCGetCategory(model),
+                })
+            end
+        end
+    end
+    Data.FastNPC.NPCs = found
+    return found
+end
+
+function Combat.fastNPCRefreshFilter(npcs)
+    local categorySet = {}
+    for _, npc in ipairs(npcs) do
+        if npc.Model and npc.Model.Parent then categorySet[npc.Category] = true end
+    end
+    local categories = {}
+    for category in pairs(categorySet) do table.insert(categories, category) end
+    table.sort(categories)
+    Data.FastNPC.Categories = categories
+    local signature = table.concat(categories, "|")
+    if signature == Data.FastNPC.LastCategorySignature then return end
+    Data.FastNPC.LastCategorySignature = signature
+
+    if Data.FastNPC.FirstScan then
+        for _, category in ipairs(categories) do Data.FastNPC.SelectedCategories[category] = true end
+        Data.FastNPC.FirstScan = false
+    elseif Config.FastNPCAutoIncludeNewCategories then
+        for _, category in ipairs(categories) do
+            if Data.FastNPC.SelectedCategories[category] == nil then
+                Data.FastNPC.SelectedCategories[category] = true
+            end
+        end
+    end
+
+    local existing = {}
+    for _, category in ipairs(categories) do existing[category] = true end
+    for category in pairs(Data.FastNPC.SelectedCategories) do
+        if not existing[category] then Data.FastNPC.SelectedCategories[category] = nil end
+    end
+
+    local filter = UIX.Options and UIX.Options.FastNPCFilter
+    if filter then
+        local selected = {}
+        for category, enabled in pairs(Data.FastNPC.SelectedCategories) do
+            if enabled then selected[category] = true end
+        end
+        local ok, err = pcall(function()
+            filter:SetValues(categories)
+            filter:SetValue(selected)
+        end)
+        if not ok then warn("[FAST NPC] Could not refresh category dropdown: " .. tostring(err)) end
+    end
+    print(string.format("[FAST NPC] Discovered %d category type(s)", #categories))
+end
+
+function Combat.fastNPCIsCategorySelected(category)
+    return Data.FastNPC.SelectedCategories[category] == true
+end
+
+function Combat.fastNPCGetFiltered()
+    local result = {}
+    for _, npc in ipairs(Data.FastNPC.NPCs) do
+        if Combat.fastNPCIsValid(npc.Model)
+            and not Data.FastNPC.Processed[npc.Model]
+            and not Data.FastNPC.Skipped[npc.Model]
+            and Combat.fastNPCIsCategorySelected(npc.Category) then
+            table.insert(result, npc)
+        end
+    end
+    return result
+end
+
+function Combat.fastNPCFindCrowbar()
+    local char = Combat.fastNPCGetCharacter()
+    if char then
+        local equipped = char:FindFirstChild("Crowbar")
+        if equipped and equipped:IsA("Tool") then return equipped end
+    end
+    local backpack = LP:FindFirstChildOfClass("Backpack")
+    if backpack then
+        local stored = backpack:FindFirstChild("Crowbar")
+        if stored and stored:IsA("Tool") then return stored end
+    end
+    return nil
+end
+
+function Combat.fastNPCEquipCrowbar()
+    local started = os.clock()
+    while os.clock() - started < Config.FastNPCEquipTimeout do
+        if not State.Running then return nil end
+        local char = Combat.fastNPCGetCharacter()
+        local hum = Combat.fastNPCGetCharacterHumanoid()
+        local tool = Combat.fastNPCFindCrowbar()
+        if not char or not hum or hum.Health <= 0 or not tool then
+            task.wait(0.15)
+            continue
+        end
+        if tool.Parent ~= char then
+            pcall(function() hum:EquipTool(tool) end)
+            task.wait(0.15)
+        end
+        if tool.Parent == char then return tool end
+        task.wait(0.1)
+    end
+    return nil
+end
+
+function Combat.fastNPCGetBehindCFrame(npcRoot)
+    if not npcRoot then return nil end
+    local forward = npcRoot.CFrame.LookVector
+    forward = Vector3.new(forward.X, 0, forward.Z)
+    if forward.Magnitude < 0.01 then return nil end
+    forward = forward.Unit
+    local position = npcRoot.Position - forward * Config.FastNPCBehindDistance + Vector3.new(0, 1.5, 0)
+    return CFrame.lookAt(position, npcRoot.Position)
+end
+
+function Combat.fastNPCTeleportBehind(npc)
+    if not Combat.fastNPCIsValid(npc.Model) then return false end
+    local char = Combat.fastNPCGetCharacter()
+    local root = Combat.fastNPCGetCharacterRoot()
+    local npcRoot = Combat.fastNPCGetModelRoot(npc.Model)
+    if not char or not root or not npcRoot then return false end
+    local desired = Combat.fastNPCGetBehindCFrame(npcRoot)
+    if not desired then return false end
+    return pcall(function() char:PivotTo(desired) end)
+end
+
+function Combat.fastNPCStartFollowing(npc)
+    local hum = Combat.fastNPCGetCharacterHumanoid()
+    if not hum then return function() end end
+    local previousAutoRotate = hum.AutoRotate
+    local running, lastUpdate = true, 0
+    pcall(function() hum.AutoRotate = false end)
+    Combat.fastNPCTeleportBehind(npc)
+    local connection
+    connection = RunService.Heartbeat:Connect(function()
+        if not running or not State.Running or not Data.FastNPC.Active then return end
+        if os.clock() - lastUpdate < Config.FastNPCFollowUpdateInterval then return end
+        lastUpdate = os.clock()
+        local char = Combat.fastNPCGetCharacter()
+        local currentHum = Combat.fastNPCGetCharacterHumanoid()
+        local playerRoot = Combat.fastNPCGetCharacterRoot()
+        local npcRoot = Combat.fastNPCGetModelRoot(npc.Model)
+        if not char or not currentHum or currentHum.Health <= 0 or not playerRoot
+            or not npcRoot or not Combat.fastNPCIsValid(npc.Model) then return end
+        local desired = Combat.fastNPCGetBehindCFrame(npcRoot)
+        if not desired then return end
+        if (playerRoot.Position - desired.Position).Magnitude >= Config.FastNPCFollowCorrectionDistance then
+            pcall(function() char:PivotTo(desired) end)
+        end
+    end)
+    local cleanup = function()
+        if not running then return end
+        running = false
+        if connection then connection:Disconnect(); connection = nil end
+        local currentHum = Combat.fastNPCGetCharacterHumanoid()
+        if currentHum then pcall(function() currentHum.AutoRotate = previousAutoRotate end) end
+    end
+    Data.FastNPC.StopFollowing = cleanup
+    return cleanup
+end
+
+function Combat.fastNPCStopFollowing()
+    local cleanup = Data.FastNPC.StopFollowing
+    Data.FastNPC.StopFollowing = nil
+    if cleanup then pcall(cleanup) end
+end
+
+function Combat.fastNPCAttackNPC(npc, tool)
+    if not Combat.fastNPCIsValid(npc.Model) then return "invalid" end
+    local hum = npc.Humanoid
+    if not hum or hum.Health <= 0 then
+        Data.FastNPC.Processed[npc.Model] = true
+        return "completed"
+    end
+    if not tool or tool.Parent ~= Combat.fastNPCGetCharacter() then
+        tool = Combat.fastNPCEquipCrowbar()
+        if not tool then return "crowbar_unavailable" end
+    end
+    if not Combat.fastNPCIsValid(npc.Model) then return "invalid" end
+
+    print("[FAST NPC] Attacking: " .. tostring(npc.Category) .. " | " .. npc.Model:GetFullName())
+    Data.FastNPC.LastStatus = "attacking " .. tostring(npc.Category)
+    local stopFollowing = Combat.fastNPCStartFollowing(npc)
+    local noDamageAttempts = 0
+    local previousHealth = hum.Health
+    local started = os.clock()
+    local completed = false
+    local result = "timeout"
+
+    while State.Running do
+        local signal = Heist.fastEscapeGetSignal()
+        if signal then result = "escape:" .. signal; break end
+        if not Combat.fastNPCIsValid(npc.Model) then completed = true; result = "completed"; break end
+        if os.clock() - started >= Config.FastNPCTargetTimeout then
+            result = "timeout"
+            break
+        end
+
+        local char = Combat.fastNPCGetCharacter()
+        local playerHum = Combat.fastNPCGetCharacterHumanoid()
+        if not char or not playerHum or playerHum.Health <= 0 then
+            result = "no_character"
+            break
+        end
+        if tool.Parent ~= char then
+            tool = Combat.fastNPCEquipCrowbar()
+            if not tool then result = "crowbar_unavailable"; break end
+        end
+        if tool.Enabled and tool.Parent == char then
+            pcall(function() tool:Activate() end)
+        end
+        task.wait(Config.FastNPCAttackInterval)
+        if not hum.Parent then completed = true; result = "completed"; break end
+        local currentHealth = hum.Health
+        if currentHealth <= 0 then completed = true; result = "completed"; break end
+        if currentHealth < previousHealth then
+            noDamageAttempts = 0
+            print(string.format("[FAST NPC][HIT] %s | %.1f -> %.1f", npc.Category, previousHealth, currentHealth))
+        else
+            noDamageAttempts = noDamageAttempts + 1
+            print(string.format("[FAST NPC][MISS] %s | %d/%d", npc.Category, noDamageAttempts, Config.FastNPCMaxNoDamageAttempts))
+        end
+        previousHealth = currentHealth
+        if noDamageAttempts >= Config.FastNPCMaxNoDamageAttempts then
+            Data.FastNPC.Skipped[npc.Model] = true
+            print("[FAST NPC] Skipping after repeated no-damage attempts: " .. tostring(npc.Category))
+            result = "no_damage"
+            break
+        end
+    end
+
+    pcall(stopFollowing)
+    if Data.FastNPC.StopFollowing == stopFollowing then
+        Data.FastNPC.StopFollowing = nil
+    end
+    if completed then
+        Data.FastNPC.Processed[npc.Model] = true
+        print("[FAST NPC] NPC completed: " .. tostring(npc.Category))
+    end
+    return result
+end
+
+function Combat.fastNPCSortByDistance(npcs)
+    local playerRoot = Combat.fastNPCGetCharacterRoot()
+    if not playerRoot then return npcs end
+    table.sort(npcs, function(a, b)
+        local rootA = Combat.fastNPCGetModelRoot(a.Model)
+        local rootB = Combat.fastNPCGetModelRoot(b.Model)
+        if not rootA then return false end
+        if not rootB then return true end
+        return (rootA.Position - playerRoot.Position).Magnitude < (rootB.Position - playerRoot.Position).Magnitude
+    end)
+    return npcs
+end
+
+function Combat.fastNPCResetTracking()
+    Data.FastNPC.Processed = setmetatable({}, { __mode = "k" })
+    Data.FastNPC.Skipped = setmetatable({}, { __mode = "k" })
+end
+
+function Combat.fastNPCRefreshNow()
+    local npcs = Combat.fastNPCDiscover()
+    Combat.fastNPCRefreshFilter(npcs)
+    return npcs
+end
+
+function Combat.fastNPCKnockoutUntilEscape()
+    Data.FastNPC.Active = true
+    local scanAt = 0
+    local tool = nil
+    local ok, reason = false, "stopped"
+    print("[FAST NPC] Crowbar fallback started")
+
+    while State.Running do
+        local signal = Heist.fastEscapeGetSignal()
+        if signal then ok, reason = true, signal; break end
+        if not Lib.isActiveHeistMap(Lib.getMap()) then reason = "round_ended"; break end
+
+        if not tool or tool.Parent ~= Combat.fastNPCGetCharacter() then
+            tool = Combat.fastNPCEquipCrowbar()
+            if not tool then
+                Data.FastNPC.LastStatus = "waiting for Crowbar"
+                task.wait(0.5)
+                continue
+            end
+        end
+
+        if scanAt == 0 or os.clock() - scanAt >= Config.FastNPCScanInterval then
+            local npcs = Combat.fastNPCDiscover()
+            Combat.fastNPCRefreshFilter(npcs)
+            scanAt = os.clock()
+        end
+
+        local targets = Combat.fastNPCSortByDistance(Combat.fastNPCGetFiltered())
+        if #targets == 0 then
+            local selectedCount = 0
+            for _, enabled in pairs(Data.FastNPC.SelectedCategories) do
+                if enabled then selectedCount = selectedCount + 1 end
+            end
+            Data.FastNPC.LastStatus = selectedCount == 0
+                and "no NPC categories selected"
+                or "waiting for live NPCs / escape signal"
+            task.wait(math.min(0.5, Config.FastNPCScanInterval))
+            continue
+        end
+
+        for _, npc in ipairs(targets) do
+            if not State.Running then reason = "stopped"; break end
+            signal = Heist.fastEscapeGetSignal()
+            if signal then ok, reason = true, signal; break end
+            if Combat.fastNPCIsValid(npc.Model)
+                and not Data.FastNPC.Processed[npc.Model]
+                and not Data.FastNPC.Skipped[npc.Model]
+                and Combat.fastNPCIsCategorySelected(npc.Category) then
+                local result = Combat.fastNPCAttackNPC(npc, tool)
+                if string.sub(tostring(result), 1, 7) == "escape:" then
+                    ok, reason = true, string.sub(result, 8)
+                    break
+                end
+                if result == "crowbar_unavailable" then tool = nil; break end
+            end
+            task.wait(0.1)
+        end
+        if ok then break end
+        task.wait(0.1)
+    end
+
+    Data.FastNPC.Active = false
+    Combat.fastNPCStopFollowing()
+    if tool and tool.Parent and tool.Parent:IsA("Model") then
+        -- No remote-based equip/unequip: the standalone script uses the normal Tool handler.
+    end
+    Data.FastNPC.LastStatus = "fallback ended: " .. tostring(reason)
+    print(string.format("[FAST NPC] Fallback ended | reason=%s", tostring(reason)))
+    return ok, reason
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- [V2.1] QUEST & CONTRACT BOARD
 -- ═══════════════════════════════════════════════════════════════
 -- [V2.1] QUEST & CONTRACT BOARD (Confirmed protocol)
 -- Decompiled QuestBoardClient + QuestBoard module:
@@ -3111,6 +3589,349 @@ end
 -- HEIST SEQUENCE
 -- ═══════════════════════════════════════════════════════════════
 
+function Heist.fastEscapeReadHUD()
+    -- Read only visible text explicitly identifying the van-leave HUD.
+    -- The generic timer scanner can select unrelated live countdowns, such
+    -- as MainFrame.Boosts.Diamonds.Timer, and must not drive Fast Escape.
+    local result = {
+        caught = false,
+        canLeave = false,
+        vanSeconds = nil,
+        vanText = nil,
+        caughtText = nil,
+        canLeaveText = nil,
+    }
+    local playerGui = LP:FindFirstChild("PlayerGui")
+    if not playerGui then return result end
+
+    local function readText(text)
+        text = tostring(text or "")
+        if text == "" then return end
+        local upper = string.upper(text):gsub("<[^>]->", "")
+        local trimmed = upper:gsub("^%s+", ""):gsub("%s+$", "")
+        if trimmed == "CAUGHT!" or trimmed == "CAUGHT" then
+            result.caught = true
+            result.caughtText = text
+        end
+        if upper:find("YOU CAN LEAVE", 1, true) then
+            result.canLeave = true
+            result.canLeaveText = text
+        end
+        if upper:find("VAN LEAVES IN", 1, true) then
+            result.vanText = text
+            local minutes, seconds = upper:match("VAN%s+LEAVES%s+IN%s*:?%s*(%d+)%s*:%s*(%d+)")
+            if minutes and seconds then
+                result.vanSeconds = tonumber(minutes) * 60 + tonumber(seconds)
+            else
+                local secondsOnly = upper:match("VAN%s+LEAVES%s+IN%s*:?%s*(%d+)%s*[Ss]")
+                if secondsOnly then
+                    result.vanSeconds = tonumber(secondsOnly)
+                else
+                    local integer = upper:match("VAN%s+LEAVES%s+IN%s*:?%s*(%d+)%s*[!%.]?$")
+                    if integer then result.vanSeconds = tonumber(integer) end
+                end
+            end
+        end
+    end
+
+    local function isVisibleInPlayerGui(node)
+        local current = node
+        while current and current ~= playerGui do
+            if current:IsA("GuiObject") and not current.Visible then return false end
+            if current:IsA("ScreenGui") and not current.Enabled then return false end
+            current = current.Parent
+        end
+        return current == playerGui
+    end
+
+    for _, descendant in ipairs(playerGui:GetDescendants()) do
+        if (descendant:IsA("TextLabel") or descendant:IsA("TextButton") or descendant:IsA("TextBox"))
+            and isVisibleInPlayerGui(descendant) then
+            readText(descendant.Text)
+        end
+    end
+    return result
+end
+
+function Heist.fastEscapeGetSignal()
+    -- Read the live HUD BEFORE Map.Finished: the leave prompt can remain
+    -- usable after the game's map state has already flipped to Finished.
+    local hud = Heist.fastEscapeReadHUD()
+    if Lib.isDead() then return "dead" end
+    -- Explicit leave permission / countdown on the live HUD takes priority
+    -- over the generic Caught attribute: this is the game's caught-but-can-leave
+    -- state shown in the user's screenshots, not a terminal arrest.
+    if hud.canLeave then
+        print("[FAST] HUD leave permission detected | text=" .. tostring(hud.canLeaveText))
+        return "can_leave_hud"
+    end
+    if hud.vanSeconds ~= nil and hud.vanSeconds <= 30 and hud.caught then
+        print(string.format("[FAST] HUD van countdown reached %ds | caughtHUD=%s | text=%s",
+            hud.vanSeconds, tostring(hud.caught), tostring(hud.vanText)))
+        return "van_timer_hud"
+    end
+    if hud.caught then return "caught_hud" end
+    if Lib.isCaught() then return "caught" end
+    if Data.HeistSignals.VanLeaving then return "van_leaving" end
+    if Data.HeistSignals.VanSeatsOpen then return "can_leave_notify" end
+
+    -- Do not consult Lib.getRoundTimer() in Fast Escape. That generic reader
+    -- can validate an unrelated boost timer as a live countdown.
+    if not Lib.isActiveHeistMap(Lib.getMap()) or Lib.isFinished() then return "round_ended" end
+    return nil
+end
+
+function Heist.fastEscapeWaitForSignal(caughtAlready)
+    print("[FAST] Waiting for game HUD: CAUGHT! → YOU CAN LEAVE / VAN LEAVES IN countdown")
+    Data.FastNPC.LastStatus = "waiting for visible van-leave HUD"
+    local caughtSeen = caughtAlready == true
+    local lastLog = 0
+    while State.Running do
+        local signal = Heist.fastEscapeGetSignal()
+        if signal == "caught_hud" then
+            caughtSeen = true
+        elseif signal then
+            return signal
+        end
+        if tick() - lastLog >= 5 then
+            lastLog = tick()
+            local hud = Heist.fastEscapeReadHUD()
+            print(string.format(
+                "[FAST] Holding | SUS=%.1f | caughtHUD=%s | canLeave=%s | vanTimer=%s | mapFinished=%s",
+                tonumber(Lib.getSUS()) or 0,
+                tostring(caughtSeen or hud.caught),
+                tostring(hud.canLeave),
+                hud.vanSeconds ~= nil and (tostring(hud.vanSeconds) .. "s") or "not-found",
+                tostring(Lib.isFinished())
+            ))
+        end
+        task.wait(0.15)
+    end
+    return "stopped"
+end
+
+function Heist.fastEscapeBoardVan(signal)
+    local function hudAllowsBoarding()
+        local hud = Heist.fastEscapeReadHUD()
+        return hud.canLeave or (hud.caught and hud.vanSeconds ~= nil and hud.vanSeconds <= 30)
+            or signal == "van_leaving" or signal == "can_leave_notify"
+            or signal == "can_leave_hud" or signal == "van_timer_hud"
+    end
+    if Lib.isDead() or (Lib.isCaught() and not hudAllowsBoarding()) then
+        return false, Lib.isDead() and "dead" or "caught"
+    end
+    if Lib.isVanSeated() then
+        print("[FAST] VanSeated attribute already confirmed")
+        return true, "already_seated"
+    end
+
+    print("[FAST] Leave HUD confirmed — directly placing character on a Truck/Boat seat")
+    local seated = false
+    local reason = "no_seats"
+    local attempts = 8
+
+    for attempt = 1, attempts do
+        if not State.Running then return false, "stopped" end
+        if Lib.isDead() or (Lib.isCaught() and not hudAllowsBoarding()) then
+            return false, Lib.isDead() and "dead" or "caught"
+        end
+        if Lib.isVanSeated() then
+            seated, reason = true, "van_seated_attribute"
+            break
+        end
+
+        local char = Lib.getChar()
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+        if not char or not hum or not root then
+            reason = "character_not_ready"
+            task.wait(0.25)
+            continue
+        end
+
+        -- Do not call Heist.sitOnSeat(): its standard abort guard treats
+        -- Map.Finished as terminal even while the leave HUD and vehicle seats
+        -- are still present. This path verifies actual seat occupancy itself.
+        local seats = {}
+        local currentMap = Lib.getMap()
+        if currentMap then
+            for _, containerName in ipairs({"Truck", "Boat"}) do
+                local vehicle = currentMap:FindFirstChild(containerName)
+                if vehicle then
+                    for _, descendant in ipairs(vehicle:GetDescendants()) do
+                        if descendant:IsA("Seat") then table.insert(seats, descendant) end
+                    end
+                end
+            end
+        end
+        if #seats == 0 then
+            reason = "no_truck_boat_seats"
+        else
+            for _, seat in ipairs(seats) do
+                if seat and seat.Parent and seat:IsA("Seat")
+                    and (seat.Occupant == nil or seat.Occupant == hum)
+                    and not seat.Disabled then
+                    local moved = pcall(function()
+                        char:PivotTo(seat.CFrame + Vector3.new(0, 2, 0))
+                    end)
+                    if not moved then
+                        pcall(function() root.CFrame = seat.CFrame + Vector3.new(0, 2, 0) end)
+                    end
+                    task.wait(0.12)
+                    pcall(function() seat:Sit(hum) end)
+
+                    local confirmUntil = tick() + 0.9
+                    while tick() < confirmUntil do
+                        if Lib.isVanSeated() or seat.Occupant == hum or hum.SeatPart == seat then
+                            seated = true
+                            reason = "seat_occupant_confirmed"
+                            break
+                        end
+                        if Lib.isDead() or Lib.isCaught() or not State.Running then break end
+                        task.wait(0.05)
+                    end
+                    if seated then break end
+                end
+            end
+        end
+
+        if seated then break end
+        print(string.format("[FAST] Van seat attempt %d/%d not confirmed | %s", attempt, attempts, tostring(reason)))
+        task.wait(0.25)
+    end
+
+    if not seated and Lib.isVanSeated() then
+        seated, reason = true, "van_seated_attribute"
+    end
+    if not seated then
+        warn("[FAST] Could not confirm van seat | " .. tostring(reason))
+        return false, reason
+    end
+
+    print("[FAST] Van seat confirmed | " .. tostring(reason))
+    -- Existing V2.3 protocol: LeaveNowVote is sent with no arguments.
+    -- Fire once after verified boarding rather than waiting on a stale UI attr.
+    local leaveRemote = Lib.getLeaveNowRemote()
+    if leaveRemote then
+        local fired, fireError = pcall(function() leaveRemote:FireServer() end)
+        print("[FAST] LeaveNowVote after seat | fired=" .. tostring(fired)
+            .. (fireError and (" | error=" .. tostring(fireError)) or ""))
+    else
+        warn("[FAST] LeaveNowVote remote missing after confirmed seat")
+    end
+
+    local waited, waitReason = Lib.waitForMatchResultsOrLobby()
+    return true, waited and waitReason or ("seated_wait_" .. tostring(waitReason))
+end
+
+function Heist.runFastEscapeSequence(wasReentry)
+    print("[FAST] ═══ FAST ESCAPE MODE ═══")
+    local charDeadline = tick() + 30
+    while State.Running and tick() < charDeadline and not Lib.getChar() do task.wait(0.25) end
+    if not State.Running then return end
+    if not Lib.getChar() then
+        warn("[FAST] No character after 30s; aborting Fast Escape sequence")
+        Stats.LastError = "fast_escape_no_character"
+        return
+    end
+
+    -- The V2.3 heist-ready gate has already waited for intro/loading to
+    -- finish and fired SkipEvent when AutoSkipIntro is enabled. Fast mode
+    -- intentionally ignores the other environmental clear toggles.
+    local susBefore = Lib.getSUS()
+    local glassCount, glassReason = Lib.breakAllGlassFast()
+    print(string.format("[FAST] Glass pass done | parts=%d | result=%s | SUS %.1f -> %.1f",
+        tonumber(glassCount) or 0, tostring(glassReason), susBefore, Lib.getSUS()))
+
+    local settleDeadline = tick() + Config.FastEscapeGlassSettle
+    local signal = nil
+    while State.Running and tick() < settleDeadline do
+        signal = Heist.fastEscapeGetSignal()
+        if signal then break end
+        task.wait(0.1)
+    end
+
+    if not signal then
+        print(string.format("[FAST] Glass did not trigger the CAUGHT! HUD (SUS=%.1f) — starting Crowbar NPC fallback",
+            Lib.getSUS()))
+        Data.FastNPC.LastStatus = "Fast Escape fallback running"
+        local callOK, ok, why = pcall(Combat.fastNPCKnockoutUntilEscape)
+        if not callOK then
+            Data.FastNPC.Active = false
+            Combat.fastNPCStopFollowing()
+            warn("[FAST NPC] Crowbar fallback error: " .. tostring(ok))
+            Stats.LastError = tostring(ok)
+        elseif ok then
+            signal = why
+        end
+    else
+        print("[FAST] Glass pass already produced a game HUD / leave signal")
+    end
+
+    -- CAUGHT! ends the NPC fallback; then wait for leave permission or
+    -- the explicit VAN LEAVES IN countdown before boarding.
+    if signal == "caught_hud" then
+        signal = Heist.fastEscapeWaitForSignal(true)
+    elseif not signal then
+        signal = Heist.fastEscapeWaitForSignal(false)
+    end
+    print("[FAST] Escape condition: " .. tostring(signal))
+    if signal == "stopped" or not State.Running then
+        Data.FastNPC.LastStatus = "stopped"
+        return
+    end
+
+    if signal == "caught" or signal == "dead" then
+        print("[FAST] Round ended as " .. tostring(signal) .. "; no vehicle attempt")
+    elseif signal == "round_ended" then
+        print("[FAST] Round already ended")
+    elseif State.Running then
+        local seated, result = Heist.fastEscapeBoardVan(signal)
+        print(string.format("[FAST] Boarding/result state | seated=%s | result=%s", tostring(seated), tostring(result)))
+        if State.Running and not seated and Lib.isActiveHeistMap(Lib.getMap()) and not Lib.isCaught() and not Lib.isDead() then
+            State.HeistMap = nil
+            State.RoundLiveReentry = true
+            print("[FAST] Could not confirm seat while round is live — retrying Fast Escape sequence on re-entry")
+        end
+    end
+
+    State.LastHeistEnd = tick()
+    if State.LastHeistStart and State.LastHeistEnd then
+        table.insert(Stats.Durations, State.LastHeistEnd - State.LastHeistStart)
+        if #Stats.Durations > 20 then table.remove(Stats.Durations, 1) end
+    end
+
+    if Lib.isCaught() then
+        State.ConsecutiveFailures = State.ConsecutiveFailures + 1
+        Stats.Caught = Stats.Caught + 1
+        if Config.NotifyOnCaught then
+            pcall(function() Fluent:Notify({ Title = "Round lost", Content = "Caught during Fast Escape.", Duration = 5 }) end)
+        end
+    elseif Lib.isDead() then
+        State.ConsecutiveFailures = State.ConsecutiveFailures + 1
+        Stats.Deaths = Stats.Deaths + 1
+    else
+        State.ConsecutiveFailures = 0
+    end
+
+    if not wasReentry then State.Rounds = State.Rounds + 1 end
+    SessionData.Rounds = State.Rounds
+    GlobalEnv[SessionKey] = SessionData
+    print(string.format("[FAST] ═══ HEIST %d %s | mode=Fast Escape | glass=%d | SUS=%.1f | caught=%s ═══",
+        State.Rounds, wasReentry and "SEGMENT" or "COMPLETE", tonumber(glassCount) or 0,
+        Lib.getSUS(), tostring(Lib.isCaught())))
+
+    if Config.NotifyOnRound then
+        pcall(function()
+            Fluent:Notify({
+                Title = "Fast Escape complete",
+                Content = string.format("Round %d | SUS %.1f | %s", State.Rounds, Lib.getSUS(), tostring(signal)),
+                Duration = 5,
+            })
+        end)
+    end
+end
+
 function Heist.runHeistSequence()
     local wasReentry = State.RoundLiveReentry == true
     State.RoundLiveReentry = false
@@ -3134,6 +3955,14 @@ function Heist.runHeistSequence()
     if not wasReentry then
         State.RoundTimer = nil
         Lib.markRoundTimerStart()
+    end
+
+    -- [V2.4] Fast Escape is a separate branch. Everything below this
+    -- point remains the V2.3 Normal Mode pipeline, unchanged.
+    if Config.AutoStealMode == "Fast Escape Mode" then
+        Combat.fastNPCResetTracking()
+        Heist.runFastEscapeSequence(wasReentry)
+        return
     end
 
     -- [V2.1] contract focus: steer the round toward the active contract
@@ -4982,6 +5811,7 @@ UIX.Tabs = {
 }
 
 local Options = Fluent.Options
+UIX.Options = Options
 
 -- Status display references
 UIX.StatusParagraph  = nil
@@ -5128,6 +5958,18 @@ UIX.Tabs.Dashboard:AddButton({
 -- ═══════════════════════════════════════════════════════════════
 -- MAIN TAB (auto-steal core — V1 element ids preserved)
 -- ═══════════════════════════════════════════════════════════════
+
+UIX.Tabs.Main:AddDropdown("AutoStealMode", {
+    Title = "Auto Steal Mode",
+    Description = "Normal Mode preserves the V2.3 pipeline. Fast Escape breaks glass, raises SUS with Crowbar NPC fallback, then boards the van.",
+    Values = {"Normal Mode", "Fast Escape Mode"},
+    Default = Config.AutoStealMode,
+    Multi = false,
+    Callback = function(v)
+        Config.AutoStealMode = v
+        print("[AUTO] Mode selected: " .. tostring(v) .. " (applies to the next heist sequence)")
+    end,
+})
 
 UIX.Tabs.Main:AddToggle("AutoSteal", {
     Title = "Auto Steal (master)",
@@ -5525,6 +6367,121 @@ UIX.Tabs.Combat:AddButton({
 UIX.CombatInfoPara = UIX.Tabs.Combat:AddParagraph({
     Title = "Last Combat Pass",
     Content = "none",
+})
+
+UIX.Tabs.Combat:AddParagraph({
+    Title = "Fast Escape NPC Fallback (Crowbar)",
+    Content = "Used only by Fast Escape Mode when glass does not trigger the game CAUGHT! HUD. Uses the standalone V5 dynamic NPC scan, Crowbar Tool:Activate(), health verification, behind-target positioning, and continuous following. The visible CAUGHT! / YOU CAN LEAVE / VAN LEAVES IN HUD controls the handoff—not a guessed SUS number.",
+})
+
+UIX.Tabs.Combat:AddDropdown("FastNPCFilter", {
+    Title = "Fast Escape NPC Categories",
+    Description = "Search/select which NPC model names the Crowbar fallback may attack. First scan selects all detected categories.",
+    Values = {},
+    Multi = true,
+    Search = true,
+    Default = {},
+})
+Options.FastNPCFilter = Fluent.Options.FastNPCFilter
+Options.FastNPCFilter:OnChanged(function(value)
+    if type(value) ~= "table" then return end
+    Data.FastNPC.SelectedCategories = {}
+    for category, enabled in pairs(value) do
+        if enabled == true then Data.FastNPC.SelectedCategories[category] = true end
+    end
+end)
+
+UIX.Tabs.Combat:AddToggle("FastNPCAutoIncludeNew", {
+    Title = "Auto Include New NPC Types",
+    Description = "Automatically selects categories discovered later during the Fast Escape fallback.",
+    Default = Config.FastNPCAutoIncludeNewCategories,
+    Callback = function(v) Config.FastNPCAutoIncludeNewCategories = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCScanInterval", {
+    Title = "NPC Scan Interval",
+    Description = "Time between dynamic Workspace Humanoid scans.",
+    Default = Config.FastNPCScanInterval, Min = 1, Max = 10, Rounding = 0,
+    Callback = function(v) Config.FastNPCScanInterval = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCAttackInterval", {
+    Title = "Crowbar Attack Interval",
+    Description = "Delay between normal Crowbar Tool:Activate() attempts.",
+    Default = Config.FastNPCAttackInterval, Min = 0.52, Max = 1.5, Rounding = 2,
+    Callback = function(v) Config.FastNPCAttackInterval = math.max(0.52, v) end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCMaxNoDamageAttempts", {
+    Title = "Maximum Failed Hits",
+    Description = "Skip one NPC after this many consecutive hits without health reduction.",
+    Default = Config.FastNPCMaxNoDamageAttempts, Min = 1, Max = 10, Rounding = 0,
+    Callback = function(v) Config.FastNPCMaxNoDamageAttempts = math.floor(v) end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCTargetTimeout", {
+    Title = "Per-NPC Timeout",
+    Description = "Maximum seconds spent on one NPC before moving on.",
+    Default = Config.FastNPCTargetTimeout, Min = 5, Max = 60, Rounding = 0,
+    Callback = function(v) Config.FastNPCTargetTimeout = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCBehindDistance", {
+    Title = "Distance Behind NPC",
+    Description = "Position used by the Crowbar follower.",
+    Default = Config.FastNPCBehindDistance, Min = 1.5, Max = 7, Rounding = 1,
+    Callback = function(v) Config.FastNPCBehindDistance = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCFollowUpdateInterval", {
+    Title = "Follow Update Interval",
+    Description = "How often the follower checks target alignment.",
+    Default = Config.FastNPCFollowUpdateInterval, Min = 0.03, Max = 0.25, Rounding = 2,
+    Callback = function(v) Config.FastNPCFollowUpdateInterval = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastNPCFollowCorrectionDistance", {
+    Title = "Follow Correction Distance",
+    Description = "Minimum position error before correcting character position.",
+    Default = Config.FastNPCFollowCorrectionDistance, Min = 0.1, Max = 2, Rounding = 2,
+    Callback = function(v) Config.FastNPCFollowCorrectionDistance = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastEscapeSUSCap", {
+    Title = "SUS Reference Value (diagnostic only)",
+    Description = "Display-only reference. Fast Escape uses the visible game HUD, not a guessed SUS number, to decide when caught/leave has occurred.",
+    Default = Config.FastEscapeSUSCap, Min = 50, Max = 150, Rounding = 0,
+    Callback = function(v) Config.FastEscapeSUSCap = v end,
+})
+
+UIX.Tabs.Combat:AddSlider("FastEscapeGlassSettle", {
+    Title = "Glass SUS Settle Time",
+    Description = "Time allowed for glass suspicion changes to replicate before Crowbar fallback starts.",
+    Default = Config.FastEscapeGlassSettle, Min = 0.5, Max = 5, Rounding = 1,
+    Callback = function(v) Config.FastEscapeGlassSettle = v end,
+})
+
+UIX.Tabs.Combat:AddButton({
+    Title = "Rescan Fast Escape NPCs",
+    Description = "Discover current Workspace NPCs and refresh the category dropdown.",
+    Callback = function()
+        local npcs = Combat.fastNPCRefreshNow()
+        Lib.notify("Fast Escape NPCs", "Discovered " .. tostring(#npcs) .. " live NPC(s).", 3)
+    end,
+})
+
+UIX.Tabs.Combat:AddButton({
+    Title = "Reset Fast Escape NPC Tracking",
+    Description = "Clear processed/skipped records so live NPCs can be reconsidered.",
+    Callback = function()
+        Combat.fastNPCResetTracking()
+        Lib.notify("Fast Escape NPCs", "Processed and skipped tracking reset.", 3)
+    end,
+})
+
+UIX.FastEscapeInfoPara = UIX.Tabs.Combat:AddParagraph({
+    Title = "Fast Escape Fallback Status",
+    Content = "Idle — runs in Fast Escape Mode until the game displays CAUGHT! or a leave/van signal.",
 })
 
 -- ═══════════════════════════════════════════════════════════════
@@ -6480,6 +7437,18 @@ task.spawn(function()
             pcall(function() UIX.CombatInfoPara:SetDesc(text) end)
         end
 
+        if UIX.FastEscapeInfoPara then
+            local cap, capSource = Lib.getSUSCap()
+            local selectedCount = 0
+            for _, enabled in pairs(Data.FastNPC.SelectedCategories) do
+                if enabled then selectedCount = selectedCount + 1 end
+            end
+            local npcText = string.format("%s\nSUS: %.1f / %.1f (%s)\nCategories selected: %d",
+                tostring(Data.FastNPC.LastStatus or "idle"), Lib.getSUS(), cap,
+                tostring(capSource), selectedCount)
+            pcall(function() UIX.FastEscapeInfoPara:SetDesc(npcText) end)
+        end
+
         if UIX.StatsParagraph then
             local sessionMins = math.floor((tick() - Stats.SessionStart) / 60)
             local avgDur = 0
@@ -6692,7 +7661,7 @@ UIX.Window:SelectTab(1)
 
 Fluent:Notify({
     Title = "Rob it",
-    Content = "Heist Suite v2.3 loaded. Fixes: false-positive escape (stale 'leaves in' timer labels no longer abort a fresh heist — stealing runs to 100%), escape now actually boards the van during a live round instead of idling until caught, and a still-live round re-enters to steal the remaining loot. Earlier: compile fix, restart fix, live GUI data, escape intelligence, guard combat, quests & contracts.",
+    Content = "Heist Suite v2.4 loaded. Fast Escape Mode + Crowbar NPC fallback added. Normal Mode retains V2.3 behavior. Earlier fixes: false-positive escape (stale 'leaves in' timer labels no longer abort a fresh heist — stealing runs to 100%), escape now actually boards the van during a live round instead of idling until caught, and a still-live round re-enters to steal the remaining loot. Earlier: compile fix, restart fix, live GUI data, escape intelligence, guard combat, quests & contracts.",
     Duration = 8,
 })
 
