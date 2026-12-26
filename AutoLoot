@@ -3726,6 +3726,20 @@ function Heist.fastEscapeBoardVan(signal)
     end
 
     print("[FAST] Leave HUD confirmed — directly placing character on a Truck/Boat seat")
+    -- Allow the caught/leave HUD and vehicle state to replicate.
+    print("[FAST] Leave HUD detected — waiting 2 seconds before boarding")
+    task.wait(2)
+    
+    -- Revalidate after the delay.
+    if not State.Running then return false, "stopped" end
+    if Lib.isDead() then return false, "dead" end
+    if not hudAllowsBoarding() then
+        return false, "leave_hud_disappeared"
+    end
+    
+    if Lib.isVanSeated() then
+        return true, "already_seated_after_wait"
+    end
     local seated = false
     local reason = "no_seats"
     local attempts = 8
