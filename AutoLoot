@@ -222,6 +222,45 @@
 -- ═══════════════════════════════════════════════════════════════
 
 -- ── Services ───────────────────────────────────────────────
+local RS      = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+-- Executors can run this file before Roblox has finished initializing the
+-- local client. Fluent calls LocalPlayer:GetMouse() while building its UI,
+-- so wait for the player/client objects before loading Fluent.
+local LP = nil
+local clientReadyDeadline = tick() + 90
+repeat
+    LP = Players.LocalPlayer
+    if not game:IsLoaded() or not LP then
+        task.wait(0.1)
+    end
+until (game:IsLoaded() and LP ~= nil) or tick() >= clientReadyDeadline
+
+if not LP then
+    error("[AUTO] LocalPlayer was not available after 90 seconds; execute as a client script")
+end
+
+local playerGui = LP:WaitForChild("PlayerGui", 60)
+local cameraDeadline = tick() + 60
+while not workspace.CurrentCamera and tick() < cameraDeadline do
+    task.wait(0.1)
+end
+if not playerGui then
+    error("[AUTO] PlayerGui was not available; client initialization did not finish")
+end
+if not workspace.CurrentCamera then
+    error("[AUTO] CurrentCamera was not available; client initialization did not finish")
+end
+
+local mouseOK = pcall(function() return LP:GetMouse() end)
+if not mouseOK then
+    error("[AUTO] LocalPlayer mouse was not ready; wait for the game intro/client to finish loading")
+end
+print("[AUTO] Client ready | " .. LP.Name .. " | PlayerGui + Camera available")
+
+
+
+-- ── Services ───────────────────────────────────────────────
 local RS              = game:GetService("ReplicatedStorage")
 local Players         = game:GetService("Players")
 local RunService      = game:GetService("RunService")
@@ -253,6 +292,8 @@ local Fluent, SaveManager, InterfaceManager = loadstring(game:HttpGet(
 --   Steal steal engine & objective passes · Heist sequences & lobby
 --   Esp visual overlays · Manual one-shot actions · Diag dumps
 --   UIX window/controls/automation start-stop
+-- ═══════════════════════════════════════════════════════════════
+repeat task.wait() until game:IsLoaded()
 -- ═══════════════════════════════════════════════════════════════
 local Lib, Data, Combat, Quest, Steal, Heist, Esp, Manual, Diag, UIX =
     {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
